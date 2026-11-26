@@ -1,5 +1,4 @@
 python-dotenv
 flask
-flask_cors
 requests
 huggingface_hub

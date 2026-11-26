@@ -28,14 +28,23 @@
           {% endif %}
         {% endwith %}
 
-        <div class_name="card">
-            <h2>OpenAI API Proxy</h2>
-            {% if proxy_host != 'N/A' %}
-                <p>Proxy is running and accessible at:</p>
-                <p><strong>API Base:</strong> <code>http://{{ display_host }}:{{ proxy_port }}/v1</code></p>
-                <p><strong>API Key:</strong> (Use any non-empty string)</p>
+        <div class="card">
+            <h2>OpenAI API Proxy (LiteLLM)</h2>
+            {% if proxy_url %}
+                <p>
+                    <strong>Mode:</strong> {{ 'Managed (Docker)' if proxy_managed else 'External' }}
+                    &nbsp;|&nbsp;
+                    <strong>Status:</strong> {{ 'Connected' if proxy_running else 'Unavailable' }}
+                </p>
+                <p><strong>API Base:</strong> <code>{{ proxy_url }}/v1</code></p>
+                <p><strong>Admin UI:</strong> <a href="{{ proxy_url }}/ui" target="_blank" rel="noopener">{{ proxy_url }}/ui</a></p>
+                {% if proxy_master_key %}
+                    <p><strong>API Key (Master Key):</strong> <code>{{ proxy_master_key }}</code></p>
+                {% else %}
+                    <p><strong>API Key:</strong> (Not configured in <code>LITELLM_MASTER_KEY</code>)</p>
+                {% endif %}
             {% else %}
-                <p>Proxy server is not configured or failed to start.</p>
+                <p>LiteLLM Proxy is not configured or failed to start.</p>
             {% endif %}
         </div>
 

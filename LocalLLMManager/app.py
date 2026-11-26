@@ -3,6 +3,8 @@ import sqlite3
 import re
 import subprocess
 import signal
+import atexit
+import secrets
 import threading
 import argparse
 import logging
@@ -16,9 +18,9 @@ import time
 import pathlib
 from time import sleep
 from ggufvramestimator import run_estimator
+from litellm_manager import LiteLLMManager
 from dotenv import load_dotenv
 from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, Response
-from flask_cors import CORS
 from huggingface_hub import hf_hub_download, HfApi
 
 # --- Configuration ---
@@ -36,11 +38,7 @@ app = Flask(__name__)
 app.secret_key = "123qazabcwsx098"
 
 
-# Initialize Proxy App
-proxy_app = Flask(__name__)
-CORS(proxy_app)
-
-
+litellm_manager: LiteLLMManager | None = None
 llm_server_contexts = {}
 
 
@@ -70,12 +68,25 @@ def check_default_env():
             "# Enable/disable verbose (DEBUG level) logging\n"
             "# Default: false\n"
             "APP_VERBOSE=false\n\n"
-            "# Host for the OpenAI-compatible proxy server\n"
+            "# Host for the OpenAI-compatible LiteLLM proxy server\n"
             "# Default: 0.0.0.0\n"
             "PROXY_HOST=0.0.0.0\n\n"
-            "# Port for the OpenAI-compatible proxy server\n"
-            "# Default: 8080\n"
-            "PROXY_PORT=8080\n\n"
+            "# Port for the OpenAI-compatible LiteLLM proxy server\n"
+            "# Default: 4000\n"
+            "PROXY_PORT=4000\n\n"
+            "# --- LiteLLM Proxy Configuration ---\n"
+            "# Whether LocalLLMManager starts/stops LiteLLM Proxy via Docker (default: true)\n"
+            "# Set to false to connect to an existing, unmanaged LiteLLM Proxy instance\n"
+            "LITELLM_MANAGED=true\n\n"
+            "# External LiteLLM Proxy URL (only needed when LITELLM_MANAGED=false)\n"
+            "# Example: http://127.0.0.1:4000\n"
+            "# LITELLM_PROXY_URL=\n\n"
+            "# Master key and salt key for LiteLLM Proxy (auto-generated on first run)\n"
+            f"LITELLM_MASTER_KEY=sk-llm-{secrets.token_hex(16)}\n"
+            f"LITELLM_SALT_KEY=sk-salt-{secrets.token_hex(16)}\n\n"
+            "# Optional override for how LiteLLM reaches local llama-server instances\n"
+            "# Defaults to host.docker.internal when LITELLM_MANAGED=true, or 127.0.0.1 when false\n"
+            "# LITELLM_LOCAL_NODE_HOST=\n\n"
             "# Directory to store downloaded GGUF models\n"
             "# Default: (path to LocalLLMManager/models)\n"
             "# You can override this with an absolute path if you like:\n"
@@ -99,7 +110,33 @@ def check_default_env():
             print(f"WARNING: Failed to create default .env file at {env_path}: {e}")
 
 
+def ensure_litellm_env_keys():
+    """Ensures LITELLM_MASTER_KEY and LITELLM_SALT_KEY exist in .env for upgrades from older versions."""
+    env_path = os.path.join(os.path.abspath(APP_DIR), '.env')
+    if not os.path.exists(env_path):
+        return
+
+    try:
+        with open(env_path, 'r') as f:
+            content = f.read()
+
+        additions = []
+        if not re.search(r'^\s*LITELLM_MASTER_KEY\s*=', content, re.MULTILINE):
+            additions.append(f"LITELLM_MASTER_KEY=sk-llm-{secrets.token_hex(16)}")
+        if not re.search(r'^\s*LITELLM_SALT_KEY\s*=', content, re.MULTILINE):
+            additions.append(f"LITELLM_SALT_KEY=sk-salt-{secrets.token_hex(16)}")
+
+        if additions:
+            prefix = "\n\n# --- LiteLLM Proxy Configuration (auto-generated) ---\n"
+            with open(env_path, 'a') as f:
+                f.write(prefix + "\n".join(additions) + "\n")
+            print(f"INFO: Added auto-generated LiteLLM key(s) to {env_path}")
+    except Exception as e:
+        print(f"WARNING: Failed to ensure LiteLLM keys in {env_path}: {e}")
+
+
 check_default_env()
+ensure_litellm_env_keys()
 load_dotenv(os.path.join(APP_DIR, '.env'))
 
 LLAMA_BIN_PATH = os.getenv("LLAMA_BIN_PATH", "")
@@ -242,6 +279,16 @@ def sync_code_to_node(node):
         ], capture_output=True, text=True, timeout=30)
         if res.returncode != 0:
             return False, f"Failed to sync ggufvramestimator.py: {res.stderr.strip()}"
+
+        # Copy litellm_manager.py
+        litellm_src = os.path.join(APP_DIR, "litellm_manager.py")
+        litellm_dest = f"{node['username']}@{node['host']}:~/LocalLLMManager/LocalLLMManager/litellm_manager.py"
+        res = subprocess.run([
+            "scp", "-i", node["keyfile"], "-o", "StrictHostKeyChecking=accept-new",
+            litellm_src, litellm_dest
+        ], capture_output=True, text=True, timeout=30)
+        if res.returncode != 0:
+            return False, f"Failed to sync litellm_manager.py: {res.stderr.strip()}"
             
         # Copy templates
         tmpl_src = os.path.join(APP_DIR, "templates")
@@ -952,16 +999,18 @@ def index():
                 )
                 rc, stdout, _ = run_ssh_command(first_active_node, cmd_repos)
                 if rc == 0:
-                    local_models = json.loads(stdout.strip())
+                    json_line = next((l.strip() for l in reversed(stdout.strip().splitlines()) if l.strip()), "[]")
+                    local_models = json.loads(json_line)
             except Exception as e:
                 logger.error(f"Error fetching remote models for index page: {e}")
 
     all_custom_args = get_all_custom_args()
     all_custom_args_json = json.dumps(all_custom_args)
 
-    proxy_host = app.config.get('PROXY_HOST', 'N/A')
-    proxy_port = app.config.get('PROXY_PORT', 'N/A')
-    display_host = "127.0.0.1" if proxy_host == "0.0.0.0" else proxy_host
+    proxy_url = litellm_manager.proxy_url if litellm_manager else None
+    proxy_master_key = litellm_manager.master_key if litellm_manager else ""
+    proxy_managed = litellm_manager.managed if litellm_manager else True
+    proxy_running = litellm_manager.is_running if litellm_manager else False
 
     downloads_list = []
     for key, data in background_downloads.items():
@@ -980,9 +1029,10 @@ def index():
         models=local_models,
         contexts=llm_server_contexts,
         all_custom_args_json=all_custom_args_json,
-        proxy_host=proxy_host,
-        display_host=display_host,
-        proxy_port=proxy_port,
+        proxy_url=proxy_url,
+        proxy_master_key=proxy_master_key,
+        proxy_managed=proxy_managed,
+        proxy_running=proxy_running,
         nodes=NODES,
         downloads_list=downloads_list
     )
@@ -1031,7 +1081,8 @@ def manage_local_models():
         rc_repos, stdout_repos, stderr_repos = run_ssh_command(node, cmd_repos)
         if rc_repos == 0:
             try:
-                repos = json.loads(stdout_repos.strip())
+                json_line = next((l.strip() for l in reversed(stdout_repos.strip().splitlines()) if l.strip()), "[]")
+                repos = json.loads(json_line)
             except Exception as e:
                 repos = []
                 flash(f"Failed to parse remote models: {e}", "error")
@@ -1049,7 +1100,8 @@ def manage_local_models():
         rc_disk, stdout_disk, _ = run_ssh_command(node, cmd_disk)
         if rc_disk == 0:
             try:
-                disk_info = json.loads(stdout_disk.strip())
+                json_line = next((l.strip() for l in reversed(stdout_disk.strip().splitlines()) if l.strip()), "{}")
+                disk_info = json.loads(json_line)
             except Exception:
                 disk_info = {"total": "N/A", "used": "N/A", "free": "N/A", "percent": 0.0}
         else:
@@ -1618,6 +1670,13 @@ def load_model():
             new_context["metrics_thread_stderr"] = stderr_thread
             new_context["metrics_thread_stdout"] = stdout_thread
 
+            if litellm_manager:
+                reg_ok, reg_res = litellm_manager.register_model(alias, host, remote_port, is_local=True)
+                if reg_ok:
+                    new_context["litellm_model_id"] = reg_res
+                else:
+                    flash(f"Model loaded, but failed to register with LiteLLM Proxy: {reg_res}", "error")
+
             logger.info(f"llama-server started successfully on port {remote_port}. PID: {proc.pid}")
             flash(f"Successfully loaded {model_file} on port {remote_port}!", "success")
 
@@ -1711,6 +1770,13 @@ def load_model():
             new_context["metrics_thread_stderr"] = stderr_thread
             new_context["metrics_thread_stdout"] = stdout_thread
 
+            if litellm_manager:
+                reg_ok, reg_res = litellm_manager.register_model(alias, node["host"], remote_port, is_local=False)
+                if reg_ok:
+                    new_context["litellm_model_id"] = reg_res
+                else:
+                    flash(f"Model loaded, but failed to register with LiteLLM Proxy: {reg_res}", "error")
+
             logger.info(f"Remote llama-server started successfully on Node {node['id']} ({node['host']}):{remote_port}. Remote PID: {remote_pid}")
             flash(f"Successfully loaded {model_file} on Node {node['id']} ({node['host']}) port {remote_port}!", "success")
 
@@ -1752,6 +1818,10 @@ def unload_model():
     remote_pid = context.get("remote_pid")
 
     node = next((n for n in NODES if n["id"] == node_id), None)
+
+    # 0. Unregister from LiteLLM Proxy
+    if litellm_manager and context.get("litellm_model_id"):
+        litellm_manager.unregister_model(context["litellm_model_id"])
 
     # 1. Kill remote process if remote
     if node and not node["is_local"] and remote_pid:
@@ -1848,11 +1918,14 @@ def api_node_models():
             )
             rc, stdout, stderr = run_ssh_command(node, cmd)
             if rc != 0:
+                logger.error(f"Failed to list remote models on Node {node_id} ({node['host']}): {stderr.strip()}")
                 return jsonify({"error": f"Failed to list remote models: {stderr.strip()}"}), 500
-            return Response(stdout.strip(), mimetype='application/json')
+            json_line = next((l.strip() for l in reversed(stdout.strip().splitlines()) if l.strip()), "[]")
+            return Response(json_line, mimetype='application/json')
     except ValueError:
         return jsonify({"error": "Invalid node_id"}), 400
     except Exception as e:
+        logger.error(f"Error listing models for node {node_id_str}: {e}")
         return jsonify({"error": str(e)}), 500
 
 
@@ -2114,106 +2187,18 @@ def estimate_vram_route():
         return jsonify({"error": str(e)}), 500
 
 
-@proxy_app.route('/v1/models', methods=['GET'])
-def proxy_models():
-    """
-    Returns a list of all currently loaded models in OpenAI format.
-    """
-    model_data = []
-    for port, context in llm_server_contexts.items():
-        model_data.append({
-            "id": context['alias'],  # Use filename as the model ID
-            "object": "model",
-            "created": int(os.path.getmtime(os.path.join(MODEL_DIR, context['name']))) if os.path.exists(
-                os.path.join(MODEL_DIR, context['name'])) else int(time.time()),
-            "owned_by": "user"
-        })
-
-    return jsonify({
-        "object": "list",
-        "data": model_data
-    })
-
-
-@proxy_app.route('/v1/chat/completions', methods=['POST'])
-def proxy_chat_completions():
-    """
-    Receives an OpenAI-formatted request and forwards it (unmodified)
-    to the correct llama-server backend.
-    """
-    auth_header = request.headers.get('Authorization')
-    if not auth_header:
-        return jsonify({"error": "Authorization header is missing"}), 401
-
-    try:
-        data = request.json
-        model_name = data.get('model')
-        if not model_name:
-            return jsonify({"error": "model field is required"}), 400
-    except Exception:
-        return jsonify({"error": "Invalid JSON body"}), 400
-
-    context = get_context_by_model_alias(model_name)
-    if not context:
-        return jsonify({"error": f"Model '{model_name}' is not loaded."}), 404
-
-    target_host = context.get('host', '127.0.0.1')
-    if target_host == 'localhost':
-        target_host = '127.0.0.1'
-    target_port = context.get('port', 8100)
-    target_url = f"http://{target_host}:{target_port}/v1/chat/completions"
-
-    raw_data = request.get_data()
-
-    forward_headers = {
-        'Content-Type': request.headers.get('Content-Type', 'application/json'),
-        'Authorization': auth_header,
-        'Accept': request.headers.get('Accept', 'text/event-stream')
-    }
-
-    is_stream = data.get('stream', False)
-
-    try:
-        if is_stream:
-            proxy_response = requests.post(
-                target_url,
-                data=raw_data,
-                headers=forward_headers,
-                stream=True
-            )
-            proxy_response.raise_for_status()
-
-            return Response(
-                proxy_response.iter_content(chunk_size=8192),
-                status=proxy_response.status_code,
-                content_type=proxy_response.headers.get('Content-Type')
-            )
-        else:
-            proxy_response = requests.post(
-                target_url,
-                data=raw_data,
-                headers=forward_headers,
-                stream=False
-            )
-            proxy_response.raise_for_status()
-
-            return jsonify(proxy_response.json()), proxy_response.status_code
-
-    except requests.exceptions.RequestException as e:
-        logger.error(f"Proxy request failed: {e}")
-        return jsonify({"error": f"Failed to connect to backend model: {e}"}), 502
-    except Exception as e:
-        logger.error(f"Proxy error: {e}\n{traceback.format_exc()}")
-        return jsonify({"error": f"An internal error occurred: {e}"}), 500
-
-
 if __name__ == '__main__':
     default_host = os.environ.get('APP_HOST', '0.0.0.0')
     default_port = int(os.environ.get('APP_PORT', 5001))
     default_debug = os.environ.get('APP_DEBUG', 'false').lower() in ('true', '1', 'yes')
     default_verbose = os.environ.get('APP_VERBOSE', 'false').lower() in ('true', '1', 'yes')
     default_proxy_host = os.environ.get('PROXY_HOST', '0.0.0.0')
-    default_proxy_port = int(os.environ.get('PROXY_PORT', 8080))
+    default_proxy_port = int(os.environ.get('PROXY_PORT', 4000))
+    default_litellm_managed = os.environ.get('LITELLM_MANAGED', 'true').lower() in ('true', '1', 'yes')
+    default_litellm_proxy_url = os.environ.get('LITELLM_PROXY_URL', '').strip()
+    default_litellm_master_key = os.environ.get('LITELLM_MASTER_KEY', '').strip()
+    default_litellm_salt_key = os.environ.get('LITELLM_SALT_KEY', '').strip()
+    default_litellm_local_node_host = os.environ.get('LITELLM_LOCAL_NODE_HOST', '').strip()
     default_model_dir = os.environ.get('MODEL_DIR', os.path.join(APP_DIR, "models"))
 
     # --- Argument Parsing ---
@@ -2272,11 +2257,35 @@ if __name__ == '__main__':
     )
     parser.add_argument(
         '--proxy-host', type=str, default=default_proxy_host,
-        help=f"The host for the OpenAI Proxy. (Env: PROXY_HOST, Default: {default_proxy_host})"
+        help=f"The host for the LiteLLM Proxy. (Env: PROXY_HOST, Default: {default_proxy_host})"
     )
     parser.add_argument(
         '--proxy-port', type=int, default=default_proxy_port,
-        help=f"The port for the OpenAI Proxy. (Env: PROXY_PORT, Default: {default_proxy_port})"
+        help=f"The port for the LiteLLM Proxy. (Env: PROXY_PORT, Default: {default_proxy_port})"
+    )
+    parser.add_argument(
+        '--litellm-managed',
+        action=argparse.BooleanOptionalAction,
+        default=default_litellm_managed,
+        help="Start and stop LiteLLM Proxy via Docker automatically. Use --no-litellm-managed for an external instance. (Env: LITELLM_MANAGED, Default: True)"
+    )
+    parser.add_argument(
+        '--litellm-proxy-url',
+        type=str,
+        default=default_litellm_proxy_url,
+        help="URL of an external LiteLLM Proxy (used when --no-litellm-managed is set). (Env: LITELLM_PROXY_URL)"
+    )
+    parser.add_argument(
+        '--litellm-master-key',
+        type=str,
+        default=default_litellm_master_key,
+        help="Master key for LiteLLM Proxy authentication. (Env: LITELLM_MASTER_KEY)"
+    )
+    parser.add_argument(
+        '--litellm-local-node-host',
+        type=str,
+        default=default_litellm_local_node_host,
+        help="Hostname LiteLLM uses to reach local llama-server instances. (Env: LITELLM_LOCAL_NODE_HOST)"
     )
     parser.add_argument(
         '--model-dir',
@@ -2344,20 +2353,44 @@ if __name__ == '__main__':
 
     init_db()
 
-    app.config['PROXY_HOST'] = args.proxy_host
-    app.config['PROXY_PORT'] = args.proxy_port
-    def run_proxy_server():
-        try:
-            logger.info(f"Starting OpenAI proxy server on http://{args.proxy_host}:{args.proxy_port}")
-            proxy_app.run(host=args.proxy_host, port=args.proxy_port)
-        except Exception as e:
-            logger.error(f"Proxy server failed to start: {e}")
-            logger.error(traceback.format_exc())
+    proxy_display_host = "127.0.0.1" if args.proxy_host == "0.0.0.0" else args.proxy_host
+    resolved_proxy_url = args.litellm_proxy_url or f"http://{proxy_display_host}:{args.proxy_port}"
 
-    proxy_thread = threading.Thread(target=run_proxy_server, daemon=True)
-    proxy_thread.start()
+    litellm_manager = LiteLLMManager(
+        proxy_url=resolved_proxy_url,
+        master_key=args.litellm_master_key,
+        salt_key=default_litellm_salt_key,
+        managed=args.litellm_managed,
+        proxy_host=args.proxy_host,
+        proxy_port=args.proxy_port,
+        local_node_host=args.litellm_local_node_host or None,
+    )
 
-    sleep(1)
+    should_manage_lifecycle = (not args.debug) or (os.environ.get("WERKZEUG_RUN_MAIN") == "true")
+    if should_manage_lifecycle:
+        litellm_started = litellm_manager.start()
+        if litellm_started:
+            mode_label = "Managed (Docker)" if litellm_manager.managed else "External"
+            print(f"LiteLLM Proxy [{mode_label}] ready at: {litellm_manager.proxy_url}/v1")
+            print(f"LiteLLM Admin UI: {litellm_manager.proxy_url}/ui")
+            if litellm_manager.master_key:
+                print(f"LiteLLM Master Key: {litellm_manager.master_key}")
+        else:
+            logger.warning("LiteLLM Proxy failed to start or is unreachable. Model registration will fail until it is available.")
+
+        def _shutdown_litellm(*_args):
+            if litellm_manager:
+                litellm_manager.stop(llm_server_contexts)
+
+        atexit.register(_shutdown_litellm)
+
+        def _handle_signal(signum, _frame):
+            logger.info(f"Received signal {signum}, shutting down...")
+            _shutdown_litellm()
+            sys.exit(0)
+
+        signal.signal(signal.SIGINT, _handle_signal)
+        signal.signal(signal.SIGTERM, _handle_signal)
 
     print(f"Starting Flask app on http://{args.host}:{args.port}")
     if args.debug:
