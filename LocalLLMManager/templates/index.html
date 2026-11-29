@@ -51,14 +51,14 @@
         <h2>Loaded Models</h2>
         <div class="status-bar">
             {% if contexts %}
-                {% for port, context in contexts.items() %}
+                {% for context_id, context in contexts.items() %}
                 <div class="status-item">
                     <div>
                         <strong>{{ context.alias }}</strong>
-                        <br><small>(Running on: {{ context.host }}:{{ port }})</small>
+                        <br><small>(Running on: {{ context.host }}:{{ context.port }})</small>
                     </div>
                     <form action="/unload" method="POST" style="margin: 0;">
-                        <input type="hidden" name="port" value="{{ port }}">
+                        <input type="hidden" name="context_id" value="{{ context_id }}">
                         <button type="submit" class="button-small button-unload">Unload</button>
                     </form>
                 </div>
@@ -245,7 +245,9 @@
                 infoTrainCtx.textContent = '...';
                 infoVram16k.textContent = '...';
 
-                fetch(`/api/estimate_vram?filename=${encodeURIComponent(selectedModel)}`)
+                const nodeSelect = document.getElementById('load_node_select');
+                const selectedNodeId = nodeSelect ? nodeSelect.value : '0';
+                fetch(`/api/estimate_vram?filename=${encodeURIComponent(selectedModel)}&node_id=${encodeURIComponent(selectedNodeId)}`)
                     .then(res => res.json())
                     .then(data => {
                         if (data.error) {

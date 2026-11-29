@@ -22,7 +22,7 @@
 
         {% if contexts %}
 
-            {% for port, context in contexts.items() %}
+            {% for context_id, context in contexts.items() %}
 
             <div class="model-status-card">
                 <h1>Server Status: {{ context['alias'] }}</h1>
@@ -33,8 +33,8 @@
                     <p><strong>Model Alias:</strong> {{ context['alias'] }}</p>
                     <p><strong>Endpoint:</strong>
                         <code>
-                            <a href="http://{{ context['host'] }}:{{ port }}" target="_blank">
-                                http://{{ context['host'] }}:{{ port }}
+                            <a href="http://{{ context['host'] }}:{{ context['port'] }}" target="_blank">
+                                http://{{ context['host'] }}:{{ context['port'] }}
                             </a>
                         </code>
                     </p>
@@ -45,11 +45,11 @@
                     <div class="metric-grid">
                         <div class="metric-box">
                             <div class="metric-box-label">Tokens/Second (Last Req)</div>
-                            <div class="metric-box-value" id="tps-display-{{ port }}">0.00</div>
+                            <div class="metric-box-value" id="tps-display-{{ context_id }}">0.00</div>
                         </div>
                         <div class="metric-box">
                             <div class="metric-box-label">Total Requests (Since Load)</div>
-                            <div class="metric-box-value" id="req-count-display-{{ port }}">0</div>
+                            <div class="metric-box-value" id="req-count-display-{{ context_id }}">0</div>
                         </div>
                     </div>
                 </div>
@@ -70,11 +70,11 @@
     {% if contexts %}
     <script>
         // Define the fetch function ONCE
-        async function fetchMetrics(port) {
-            // Get elements based on unique port
-            const tpsDisplay = document.getElementById('tps-display-' + port);
-            const reqCountDisplay = document.getElementById('req-count-display-' + port);
-            const metricsUrl = '/api/metrics?port=' + port;
+        async function fetchMetrics(contextId) {
+            // Get elements based on unique context ID
+            const tpsDisplay = document.getElementById('tps-display-' + contextId);
+            const reqCountDisplay = document.getElementById('req-count-display-' + contextId);
+            const metricsUrl = '/api/metrics?context_id=' + encodeURIComponent(contextId);
 
             if (!tpsDisplay || !reqCountDisplay) {
                 // Stop trying if elements don't exist
@@ -99,10 +99,10 @@
             }
         }
 
-        // Loop through the ports from Flask and start the fetchers
-        {% for port in contexts.keys() %}
-            fetchMetrics({{ port }});
-            setInterval(() => fetchMetrics({{ port }}), 2000);
+        // Loop through the context IDs from Flask and start the fetchers
+        {% for context_id in contexts.keys() %}
+            fetchMetrics({{ context_id | tojson }});
+            setInterval(() => fetchMetrics({{ context_id | tojson }}), 2000);
         {% endfor %}
 
     </script>

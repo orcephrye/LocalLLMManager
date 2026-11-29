@@ -16,6 +16,7 @@ import requests
 import traceback
 import time
 import pathlib
+from collections import deque
 from time import sleep
 from ggufvramestimator import run_estimator
 from litellm_manager import LiteLLMManager
@@ -141,6 +142,10 @@ load_dotenv(os.path.join(APP_DIR, '.env'))
 
 LLAMA_BIN_PATH = os.getenv("LLAMA_BIN_PATH", "")
 LLAMA_SERVER_CMD = str(pathlib.Path(LLAMA_BIN_PATH).joinpath('llama-server'))
+try:
+    LLAMA_LOAD_TIMEOUT = int(os.getenv("LLAMA_LOAD_TIMEOUT", "120"))
+except ValueError:
+    LLAMA_LOAD_TIMEOUT = 120
 
 NODES = []
 
@@ -542,10 +547,8 @@ def parse_logs(log_line, metrics):
         tokens_per_sec = float(lines[-4])
         metrics["total_requests"] += 1
         metrics["last_tps"] = tokens_per_sec
-        if metrics["average_tps"] == 0.0:
-            metrics["average_tps"] = tokens_per_sec
-        else:
-            metrics["average_tps"] = (metrics["average_tps"] + tokens_per_sec) / 2.0
+        n = metrics["total_requests"]
+        metrics["average_tps"] += (tokens_per_sec - metrics["average_tps"]) / n
     except ValueError as e:
         logger.warning(f"Failed to get tokens per second with error: {e}")
         logger.debug(f"llama-server (log): {log_line.strip()}")
@@ -553,45 +556,156 @@ def parse_logs(log_line, metrics):
         logger.error(f"Error parsing log line: {e} | Line: {log_line.strip()}")
 
 
-def drain_server_stderr(proc, metrics):
+def drain_server_stream(stream, stream_name, metrics=None, recent_lines=None):
     """
-    Reads stdout from the server process and just prints it.
-    This prevents the stdout buffer from filling up and stalling the server.
-    This runs in a background thread.
+    Drains a subprocess stream (stdout or stderr) in a background thread to prevent
+    pipe buffers from filling up and stalling the server.
+    Optionally parses 'eval time =' lines into metrics and stores recent lines in a deque.
     """
     try:
-        for line in iter(proc.stderr.readline, ''):
+        for line in iter(stream.readline, ''):
             if not line:
                 break
-            if 'eval time =' in line:
+            stripped = line.strip()
+            if recent_lines is not None:
+                recent_lines.append(stripped)
+            if metrics is not None and 'eval time =' in line:
                 parse_logs(line, metrics)
-            logger.debug(f"llama-server (stderr): {line.strip()}")
-            logger.info("Log reader thread (stderr) exiting.")
+            logger.debug(f"llama-server ({stream_name}): {stripped}")
+        logger.info(f"Log reader thread ({stream_name}) exiting.")
     except Exception as e:
-        logger.error(f"Log reader thread (stderr) crashed: {e}")
+        logger.error(f"Log reader thread ({stream_name}) crashed: {e}")
 
 
-def drain_server_stdout(proc):
+def wait_for_llama_server(host, port, proc=None, node=None, remote_pid=None, timeout=None, poll_interval=1.0):
     """
-    Reads stdout from the server process and just prints it.
-    This prevents the stdout buffer from filling up and stalling the server.
-    This runs in a background thread.
+    Polls llama-server's GET /health endpoint until it returns 200 OK,
+    the process exits unexpectedly, or the timeout expires.
+    Returns (is_ready, message).
     """
-    try:
-        for line in iter(proc.stdout.readline, ''):
-            if not line:
-                break
-            logger.debug(f"llama-server (stderr): {line.strip()}")
-            logger.info("Log reader thread (stderr) exiting.")
-    except Exception as e:
-        logger.error(f"Log reader thread (stderr) crashed: {e}")
+    if timeout is None:
+        timeout = LLAMA_LOAD_TIMEOUT
+
+    probe_host = "127.0.0.1" if host in ("localhost", "0.0.0.0") else host
+    health_url = f"http://{probe_host}:{port}/health"
+    deadline = time.time() + timeout
+    last_remote_check = 0.0
+
+    while time.time() < deadline:
+        if proc is not None and remote_pid is None and proc.poll() is not None:
+            return False, f"Local llama-server exited prematurely with return code {proc.returncode}."
+
+        if node is not None and remote_pid is not None and (time.time() - last_remote_check) >= 3.0:
+            rc_check, _, _ = run_ssh_command(node, f"ps -p {remote_pid}", timeout=10)
+            last_remote_check = time.time()
+            if rc_check != 0:
+                return False, f"Remote llama-server (PID {remote_pid}) exited unexpectedly."
+
+        try:
+            resp = requests.get(health_url, timeout=2)
+            if resp.status_code == 200:
+                return True, "Ready"
+            # HTTP 503 indicates llama-server is up and still loading model weights
+        except requests.RequestException:
+            pass
+
+        time.sleep(poll_interval)
+
+    return False, f"Timed out after {timeout}s waiting for llama-server on {probe_host}:{port} to become ready."
 
 
-def find_next_available_port(start_port):
-    """Finds an unused port, starting from start_port."""
+def terminate_server_context(context, unregister_litellm=True):
+    """
+    Cleanly stops a tracked llama-server context (local or remote),
+    unregisters it from LiteLLM (if requested), and joins its log threads.
+    """
+    proc = context.get("process")
+    model_name = context.get("name", "unknown")
+    stderr_thread = context.get("metrics_thread_stderr")
+    stdout_thread = context.get("metrics_thread_stdout")
+    node_id = context.get("node_id", 0)
+    remote_pid = context.get("remote_pid")
+
+    node = next((n for n in NODES if n["id"] == node_id), None)
+
+    # 0. Unregister from LiteLLM Proxy
+    if unregister_litellm and litellm_manager and context.get("litellm_model_id"):
+        litellm_manager.unregister_model(context["litellm_model_id"])
+
+    # 1. Stop remote llama-server process if remote
+    if node and not node["is_local"] and remote_pid:
+        try:
+            logger.info(f"Unloading remote node {node['host']} process {remote_pid}")
+            run_ssh_command(node, f"kill -TERM {remote_pid}", timeout=10)
+            # Wait briefly for graceful exit before SIGKILL
+            for _ in range(5):
+                rc_alive, _, _ = run_ssh_command(node, f"ps -p {remote_pid}", timeout=10)
+                if rc_alive != 0:
+                    break
+                time.sleep(0.5)
+            else:
+                logger.warning(f"Remote process {remote_pid} did not terminate after SIGTERM, sending SIGKILL.")
+                run_ssh_command(node, f"kill -9 {remote_pid}", timeout=10)
+        except Exception as e:
+            logger.error(f"Failed to kill remote llama-server process {remote_pid}: {e}")
+
+    # 2. Terminate the local process (either local llama-server or local ssh tail log stream)
+    if proc:
+        is_ssh_proc = isinstance(proc.args, (list, tuple)) and len(proc.args) > 0 and 'ssh' in str(proc.args[0])
+        try:
+            if proc.poll() is None:
+                logger.info(f"Attempting to stop local subprocess/log stream {proc.pid} ({model_name})")
+                if os.name == 'posix':
+                    try:
+                        if is_ssh_proc:
+                            os.kill(proc.pid, signal.SIGTERM)
+                        else:
+                            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                elif os.name == 'nt':
+                    os.kill(proc.pid, signal.CTRL_BREAK_EVENT)
+
+                try:
+                    proc.wait(timeout=5)
+                    logger.info(f"Subprocess {proc.pid} terminated gracefully.")
+                except subprocess.TimeoutExpired:
+                    logger.warning(f"Subprocess {proc.pid} did not terminate, forcing SIGKILL")
+                    if os.name == 'posix':
+                        try:
+                            if is_ssh_proc:
+                                os.kill(proc.pid, signal.SIGKILL)
+                            else:
+                                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    elif os.name == 'nt':
+                        proc.kill()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    logger.info("Subprocess killed.")
+        except Exception as e:
+            logger.error(f"An error occurred while terminating process {proc.pid}: {e}")
+
+    if stderr_thread and stderr_thread.is_alive():
+        stderr_thread.join(timeout=2)
+    if stdout_thread and stdout_thread.is_alive():
+        stdout_thread.join(timeout=2)
+
+    logger.info(f"Finished terminating context for {model_name}.")
+
+
+def find_next_available_port(start_port, node_id=0):
+    """Finds an unused local port, starting from start_port."""
     port = start_port
     while True:
-        if port in llm_server_contexts:
+        context_id = f"{node_id}-{port}"
+        if context_id in llm_server_contexts or any(
+            ctx.get("node_id") == node_id and ctx.get("port") == port
+            for ctx in llm_server_contexts.values()
+        ):
             port += 1
             continue
 
@@ -1103,9 +1217,9 @@ def manage_local_models():
                 json_line = next((l.strip() for l in reversed(stdout_disk.strip().splitlines()) if l.strip()), "{}")
                 disk_info = json.loads(json_line)
             except Exception:
-                disk_info = {"total": "N/A", "used": "N/A", "free": "N/A", "percent": 0.0}
+                disk_info = {"total": "N/A", "used": "N/A", "free": "N/A", "used_pct": "0%"}
         else:
-            disk_info = {"total": "N/A", "used": "N/A", "free": "N/A", "percent": 0.0}
+            disk_info = {"total": "N/A", "used": "N/A", "free": "N/A", "used_pct": "0%"}
 
     return render_template(
         'manage.html',
@@ -1601,8 +1715,9 @@ def load_model():
 
     try:
         if node["is_local"]:
-            remote_port = find_next_available_port(STARTING_PORT)
+            remote_port = find_next_available_port(STARTING_PORT, node_id=node["id"])
             host = "localhost"
+            context_id = f"{node['id']}-{remote_port}"
             command = [
                 LLAMA_SERVER_CMD,
                 "-m", model_path,
@@ -1627,17 +1742,8 @@ def load_model():
                 **create_new_group_flags
             )
 
-            sleep(10)
-
-            return_code = proc.poll()
-            if return_code is not None:
-                stderr_output = proc.stderr.read()
-                logger.error(f"Failed to start llama-server. Return code: {return_code}")
-                logger.error(f"Stderr: {stderr_output}")
-                flash(f"Failed to start llama-server. Check console for error: {stderr_output[:200]}...", "error")
-                return redirect(url_for('index'))
-
             new_context = {
+                "context_id": context_id,
                 "process": proc,
                 "node_id": node["id"],
                 "remote_pid": None,
@@ -1650,25 +1756,40 @@ def load_model():
                 "metrics": {"total_requests": 0, "last_tps": 0.0, "average_tps": 0.0}
             }
 
-            # Start stderr reader (for metrics)
+            recent_stderr = deque(maxlen=40)
+
+            # Start drain threads immediately so pipe buffers cannot fill and stall startup
             stderr_thread = threading.Thread(
-                target=drain_server_stderr,
-                args=(proc, new_context["metrics"]),
+                target=drain_server_stream,
+                args=(proc.stderr, "stderr", new_context["metrics"], recent_stderr),
                 daemon=True
             )
             stderr_thread.start()
 
-            # Start stdout reader
             stdout_thread = threading.Thread(
-                target=drain_server_stdout,
-                args=(proc,),
+                target=drain_server_stream,
+                args=(proc.stdout, "stdout", None, None),
                 daemon=True
             )
             stdout_thread.start()
 
-            llm_server_contexts[remote_port] = new_context
             new_context["metrics_thread_stderr"] = stderr_thread
             new_context["metrics_thread_stdout"] = stdout_thread
+
+            is_ready, ready_msg = wait_for_llama_server(
+                host=host,
+                port=remote_port,
+                proc=proc,
+                timeout=LLAMA_LOAD_TIMEOUT
+            )
+            if not is_ready:
+                terminate_server_context(new_context, unregister_litellm=False)
+                tail_err = "\n".join(recent_stderr)[-300:]
+                logger.error(f"Failed to start local llama-server: {ready_msg}\nRecent stderr:\n{tail_err}")
+                flash(f"Failed to start llama-server: {ready_msg} {tail_err[:200]}", "error")
+                return redirect(url_for('index'))
+
+            llm_server_contexts[context_id] = new_context
 
             if litellm_manager:
                 reg_ok, reg_res = litellm_manager.register_model(alias, host, remote_port, is_local=True)
@@ -1683,6 +1804,7 @@ def load_model():
         else:
             # Remote Node Loading
             remote_port = find_remote_port(node)
+            context_id = f"{node['id']}-{remote_port}"
             remote_bin = str(pathlib.Path(node["llama_bin_path"]).joinpath('llama-server'))
             log_file = f"~/LocalLLMManager/llama_server_{remote_port}.log"
             
@@ -1709,16 +1831,19 @@ def load_model():
                 flash(f"Failed to parse remote process PID from output: {stdout}", "error")
                 return redirect(url_for('index'))
 
-            sleep(10)
-
-            # Check if remote process is still running
-            check_cmd = f"ps -p {remote_pid}"
-            rc_check, _, _ = run_ssh_command(node, check_cmd)
-            if rc_check != 0:
-                # Read remote logs to diagnose failure
-                rc_log, stdout_log, _ = run_ssh_command(node, f"tail -n 20 {log_file}")
-                logger.error(f"Remote process {remote_pid} failed to start. Logs:\n{stdout_log}")
-                flash(f"Failed to start remote llama-server. Error logs:\n{stdout_log[:300]}...", "error")
+            is_ready, ready_msg = wait_for_llama_server(
+                host=node["host"],
+                port=remote_port,
+                node=node,
+                remote_pid=remote_pid,
+                timeout=LLAMA_LOAD_TIMEOUT
+            )
+            if not is_ready:
+                # Read remote logs to diagnose failure and clean up if still alive
+                rc_log, stdout_log, _ = run_ssh_command(node, f"tail -n 20 {log_file}", timeout=10)
+                run_ssh_command(node, f"kill -TERM {remote_pid} 2>/dev/null || true", timeout=10)
+                logger.error(f"Remote process {remote_pid} failed to start: {ready_msg}\nLogs:\n{stdout_log}")
+                flash(f"Failed to start remote llama-server: {ready_msg} {stdout_log[:250]}", "error")
                 return redirect(url_for('index'))
 
             # Start local streaming process for remote logs
@@ -1738,6 +1863,7 @@ def load_model():
             )
 
             new_context = {
+                "context_id": context_id,
                 "process": proc, # Pipe process
                 "node_id": node["id"],
                 "remote_pid": remote_pid,
@@ -1750,23 +1876,23 @@ def load_model():
                 "metrics": {"total_requests": 0, "last_tps": 0.0, "average_tps": 0.0}
             }
 
-            # Drain standard error to capture metrics
-            stderr_thread = threading.Thread(
-                target=drain_server_stderr,
-                args=(proc, new_context["metrics"]),
-                daemon=True
-            )
-            stderr_thread.start()
-
-            # Drain stdout
+            # Remote llama-server redirects stdout+stderr into log_file, which `ssh ... tail -f` outputs on stdout
             stdout_thread = threading.Thread(
-                target=drain_server_stdout,
-                args=(proc,),
+                target=drain_server_stream,
+                args=(proc.stdout, "remote-stdout", new_context["metrics"], None),
                 daemon=True
             )
             stdout_thread.start()
 
-            llm_server_contexts[remote_port] = new_context
+            # Drain ssh stderr
+            stderr_thread = threading.Thread(
+                target=drain_server_stream,
+                args=(proc.stderr, "remote-ssh-stderr", None, None),
+                daemon=True
+            )
+            stderr_thread.start()
+
+            llm_server_contexts[context_id] = new_context
             new_context["metrics_thread_stderr"] = stderr_thread
             new_context["metrics_thread_stdout"] = stdout_thread
 
@@ -1790,87 +1916,49 @@ def load_model():
     return redirect(url_for('index'))
 
 
+def _resolve_context_key(context_id=None, port_str=None):
+    """Resolves a context key in llm_server_contexts by context_id or legacy port."""
+    if context_id and context_id in llm_server_contexts:
+        return context_id
+    if port_str is not None:
+        try:
+            port_int = int(port_str)
+            for key, ctx in llm_server_contexts.items():
+                if ctx.get("port") == port_int:
+                    return key
+        except ValueError:
+            return None
+    return None
+
+
 @app.route('/unload', methods=['POST'])
 def unload_model():
-    """Handles unloading the currently active model by terminating the server process."""
-    port_to_unload = request.form.get('port')
-    if not port_to_unload:
-        flash("Port not specified for unloading.", "error")
+    """Handles unloading an active model by terminating its server process."""
+    context_id = request.form.get('context_id', '').strip()
+    port_to_unload = request.form.get('port', '').strip()
+
+    if not context_id and not port_to_unload:
+        flash("Model context or port not specified for unloading.", "error")
         return redirect(url_for('index'))
 
-    try:
-        port_to_unload = int(port_to_unload)
-    except ValueError:
-        flash("Invalid port specified.", "error")
+    if not context_id and port_to_unload:
+        try:
+            int(port_to_unload)
+        except ValueError:
+            flash("Invalid port specified.", "error")
+            return redirect(url_for('index'))
+
+    resolved_key = _resolve_context_key(context_id=context_id or None, port_str=port_to_unload or None)
+    if not resolved_key:
+        label = context_id or f"port {port_to_unload}"
+        logger.warning(f"Attempted to unload {label}, but it was not found.")
+        flash(f"Model ({label}) not found (already unloaded?).", "success")
         return redirect(url_for('index'))
 
-    if port_to_unload not in llm_server_contexts:
-        logger.warning(f"Attempted to unload port {port_to_unload}, but it was not found.")
-        flash(f"Model on port {port_to_unload} not found (already unloaded?).", "success")
-        return redirect(url_for('index'))
-
-    context = llm_server_contexts[port_to_unload]
-    proc = context["process"]
+    context = llm_server_contexts.pop(resolved_key)
     model_name = context["name"]
-    stderr_thread = context["metrics_thread_stderr"]
-    stdout_thread = context["metrics_thread_stdout"]
-    node_id = context.get("node_id", 0)
-    remote_pid = context.get("remote_pid")
-
-    node = next((n for n in NODES if n["id"] == node_id), None)
-
-    # 0. Unregister from LiteLLM Proxy
-    if litellm_manager and context.get("litellm_model_id"):
-        litellm_manager.unregister_model(context["litellm_model_id"])
-
-    # 1. Kill remote process if remote
-    if node and not node["is_local"] and remote_pid:
-        try:
-            logger.info(f"Unloading remote node {node['host']} process {remote_pid}")
-            kill_cmd = f"kill -9 {remote_pid}"
-            run_ssh_command(node, kill_cmd)
-        except Exception as e:
-            logger.error(f"Failed to kill remote llama-server process {remote_pid}: {e}")
-
-    # 2. Terminate the local process (either local server or local tail log stream)
-    if proc:
-        try:
-            logger.info(f"Attempting to stop local subprocess/log stream {proc.pid} ({model_name})")
-            if os.name == 'posix':
-                if 'ssh' in proc.args[0]:
-                    os.kill(proc.pid, signal.SIGTERM)
-                else:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            elif os.name == 'nt':
-                os.kill(proc.pid, signal.CTRL_BREAK_EVENT)
-
-            try:
-                proc.wait(timeout=5)
-                logger.info(f"Subprocess {proc.pid} terminated gracefully.")
-            except subprocess.TimeoutExpired:
-                logger.warning(f"Subprocess {proc.pid} did not terminate, forcing kill")
-                if os.name == 'posix':
-                    if os.name == 'posix':
-                        if 'ssh' in proc.args[0]:
-                            os.kill(proc.pid, signal.SIGTERM)
-                        else:
-                            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                elif os.name == 'nt':
-                    proc.kill()
-                logger.info("Subprocess killed.")
-        except Exception as e:
-            logger.error(f"An error occurred while terminating process {proc.pid}: {e}")
-
-    if stderr_thread:
-        stderr_thread.join(timeout=2)
-    if stdout_thread:
-        stdout_thread.join(timeout=2)
-
-    logger.info("Log threads joined.")
+    terminate_server_context(context, unregister_litellm=True)
     flash(f"Successfully unloaded {model_name}.", "success")
-
-    if port_to_unload in llm_server_contexts:
-        del llm_server_contexts[port_to_unload]
 
     return redirect(url_for('index'))
 
@@ -1878,20 +1966,23 @@ def unload_model():
 @app.route('/api/metrics')
 def api_metrics():
     """Provides the latest metrics for a specific model as JSON."""
-    port_str = request.args.get('port')
-    if not port_str:
-        return jsonify({"error": "Port parameter is required"}), 400
+    context_id = request.args.get('context_id', '').strip()
+    port_str = request.args.get('port', '').strip()
+    if not context_id and not port_str:
+        return jsonify({"error": "context_id or port parameter is required"}), 400
 
     try:
-        port = int(port_str)
-        if port in llm_server_contexts:
-            return jsonify(llm_server_contexts[port]["metrics"])
+        if not context_id and port_str:
+            int(port_str)
+        resolved_key = _resolve_context_key(context_id=context_id or None, port_str=port_str or None)
+        if resolved_key:
+            return jsonify(llm_server_contexts[resolved_key]["metrics"])
         else:
-            return jsonify({"error": "Model for this port not found or unloaded"}), 404
+            return jsonify({"error": "Model context not found or unloaded"}), 404
     except ValueError:
         return jsonify({"error": "Invalid port format"}), 400
     except Exception as e:
-        logger.error(f"Error fetching metrics for port {port_str}: {e}")
+        logger.error(f"Error fetching metrics for context_id={context_id} port={port_str}: {e}")
         return jsonify({"error": "Internal server error"}), 500
 
 
@@ -2169,22 +2260,61 @@ def api_nodes_devices():
 @app.route('/api/estimate_vram')
 def estimate_vram_route():
     filename = request.args.get('filename')
+    node_id_str = request.args.get('node_id', '0')
     if not filename:
         return jsonify({"error": "No filename provided"}), 400
 
-    model_path = os.path.join(MODEL_DIR, filename)
-    if not os.path.exists(model_path):
-        return jsonify({"error": "Model file not found"}), 404
-
-    # Run estimator:
-    # We request 16384 context size.
     try:
-        data = run_estimator(model_path, [16384], 2)
-        print(f"Estimated VRAM: {data}")
-        return jsonify(data)
-    except Exception as e:
-        logger.error(f"Error estimating VRAM: {e}")
-        return jsonify({"error": str(e)}), 500
+        node_id = int(node_id_str)
+    except ValueError:
+        return jsonify({"error": "Invalid node_id"}), 400
+
+    node = next((n for n in NODES if n["id"] == node_id), None)
+    if node is None and node_id == 0:
+        # Fallback if NODES hasn't been populated (e.g., direct test_client call)
+        node = {"id": 0, "is_local": True, "is_active": True, "model_dir": MODEL_DIR}
+
+    if not node or not node.get("is_active", True):
+        return jsonify({"error": "Node not found or inactive"}), 404
+
+    if node["is_local"]:
+        model_path = os.path.join(MODEL_DIR, filename)
+        if not os.path.exists(model_path):
+            return jsonify({"error": "Model file not found"}), 404
+
+        try:
+            data = run_estimator(model_path, [16384], 2)
+            logger.debug(f"Estimated VRAM: {data}")
+            return jsonify(data)
+        except Exception as e:
+            logger.error(f"Error estimating VRAM: {e}")
+            return jsonify({"error": str(e)}), 500
+    else:
+        remote_model_path = os.path.join(node["model_dir"], filename)
+        cmd_est = (
+            f'"$HOME"/LocalLLMManager/.venv/bin/python3 -c '
+            + shlex.quote(
+                f"import sys, os, json; "
+                f"sys.path.append(os.path.expanduser('~/LocalLLMManager/LocalLLMManager')); "
+                f"from ggufvramestimator import run_estimator; "
+                f"p = {remote_model_path!r}; "
+                f"assert os.path.exists(p), 'Model file not found'; "
+                f"print(json.dumps(run_estimator(p, [16384], 2)))"
+            )
+        )
+        rc, stdout, stderr = run_ssh_command(node, cmd_est, timeout=30)
+        if rc != 0:
+            err_msg = stderr.strip() or stdout.strip() or "Failed to estimate VRAM on remote node"
+            logger.error(f"Remote VRAM estimation failed on Node {node_id} ({node['host']}): {err_msg}")
+            status = 404 if "Model file not found" in err_msg else 500
+            return jsonify({"error": err_msg}), status
+
+        try:
+            json_line = next((l.strip() for l in reversed(stdout.strip().splitlines()) if l.strip()), "{}")
+            return jsonify(json.loads(json_line))
+        except Exception as e:
+            logger.error(f"Failed to parse remote VRAM estimate JSON: {e}")
+            return jsonify({"error": f"Failed to parse remote VRAM estimate: {e}"}), 500
 
 
 if __name__ == '__main__':
@@ -2378,15 +2508,28 @@ if __name__ == '__main__':
         else:
             logger.warning("LiteLLM Proxy failed to start or is unreachable. Model registration will fail until it is available.")
 
-        def _shutdown_litellm(*_args):
+        _shutdown_state = {"done": False}
+
+        def _shutdown_all(*_args):
+            if _shutdown_state["done"]:
+                return
+            _shutdown_state["done"] = True
+
             if litellm_manager:
                 litellm_manager.stop(llm_server_contexts)
 
-        atexit.register(_shutdown_litellm)
+            if llm_server_contexts:
+                logger.info(f"Terminating {len(llm_server_contexts)} active llama-server context(s)...")
+                for ctx_key in list(llm_server_contexts.keys()):
+                    ctx = llm_server_contexts.pop(ctx_key, None)
+                    if ctx:
+                        terminate_server_context(ctx, unregister_litellm=False)
+
+        atexit.register(_shutdown_all)
 
         def _handle_signal(signum, _frame):
             logger.info(f"Received signal {signum}, shutting down...")
-            _shutdown_litellm()
+            _shutdown_all()
             sys.exit(0)
 
         signal.signal(signal.SIGINT, _handle_signal)
