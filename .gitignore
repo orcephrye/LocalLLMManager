@@ -77,6 +77,7 @@ venv.bak/
 
 # MyPy and Python checkers
 .mypy_cache/
+.ruff_cache/
 .dmypy.json
 dmypy.json
 .pyre/

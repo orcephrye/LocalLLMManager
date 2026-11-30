@@ -1,8 +1,11 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "LocalLLMManager"
 version = "2025.11.1"
-dynamic = ["dependencies"]
-description = 'Yet Another Local LLM Manager tool using llama.cpp'
+description = "Yet Another Local LLM Manager tool using llama.cpp"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -15,6 +18,19 @@ classifiers = [
   "Programming Language :: Python",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+  "python-dotenv",
+  "flask",
+  "requests",
+  "huggingface_hub",
+]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.8",
 ]
 
 [project.urls]
@@ -22,55 +38,50 @@ Documentation = "https://github.com/orcephrye/LocalLLMManager#readme"
 Issues = "https://github.com/orcephrye/LocalLLMManager/issues"
 Source = "https://github.com/orcephrye/LocalLLMManager"
 
-
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["LocalLLMManager"]
 
 [tool.setuptools.package-data]
-"LocalLLMManager" = ["templates/*.html", "litellm/*"]
+"LocalLLMManager" = ["templates/*.html", "static/**/*", "litellm/*"]
 
-[tool.setuptools.dynamic]
-dependencies = {file = ["requirements.txt"]}
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["LocalLLMManager"]
 
 [tool.ruff]
-# Enable pycodestyle (`E`) and Pyflakes (`F`) codes by default.
-select = ["E", "F"]
-ignore = ["E722"]
-
-# Allow fix for all enabled rules (when `--fix`) is provided.
-fixable = ["A", "B", "C", "D", "E", "F", "G", "I", "N", "Q", "S", "T", "W", "ANN", "ARG", "BLE", "COM", "DJ", "DTZ", "EM", "ERA", "EXE", "FBT", "ICN", "INP", "ISC", "NPY", "PD", "PGH", "PIE", "PL", "PT", "PTH", "PYI", "RET", "RSE", "RUF", "SIM", "SLF", "TCH", "TID", "TRY", "UP", "YTT"]
-unfixable = []
-
-# Exclude a variety of commonly ignored directories.
+line-length = 120
+target-version = "py311"
 exclude = [
-    ".bzr",
-    ".direnv",
-    ".eggs",
-    ".git",
-    ".git-rewrite",
-    ".hg",
-    ".mypy_cache",
-    ".nox",
-    ".pants.d",
-    ".pytype",
-    ".ruff_cache",
-    ".svn",
-    ".tox",
-    ".venv",
-    "__pypackages__",
-    "_build",
-    "buck-out",
-    "build",
-    "dist",
-    "node_modules",
-    "venv",
-    "AIChatBackend",
+  ".git",
+  ".venv",
+  "venv",
+  "__pycache__",
+  "build",
+  "dist",
+  "LocalLLMManager/ggufvramestimator.py",
 ]
 
-# Same as Black.
-line-length = 120
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+ignore = ["E501"]
 
-[tool.ruff.mccabe]
-# Unlike Flake8, default to a complexity level of 10.
+[tool.ruff.lint.per-file-ignores]
+"LocalLLMManager/app.py" = ["E402"]
+"LocalLLMManager/node_agent.py" = ["E402"]
+
+[tool.ruff.lint.isort]
+known-first-party = [
+  "app",
+  "config",
+  "db",
+  "ggufvramestimator",
+  "litellm_manager",
+  "llama_runner",
+  "model_store",
+  "node_agent",
+  "nodes",
+]
+
+[tool.ruff.lint.mccabe]
 max-complexity = 10
