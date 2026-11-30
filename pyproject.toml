@@ -28,7 +28,7 @@ where = ["."]
 include = ["LocalLLMManager"]
 
 [tool.setuptools.package-data]
-"LocalLLMManager" = ["templates/*.html", "litellm/*"]
+"LocalLLMManager" = ["templates/*.html", "static/**/*", "litellm/*"]
 
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}
