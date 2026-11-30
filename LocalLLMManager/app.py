@@ -1,7 +1,6 @@
 import argparse
 import atexit
 import datetime
-import json
 import logging
 import os
 import pathlib
@@ -91,6 +90,12 @@ NODES: list[dict] = []
 contexts_lock = threading.RLock()
 downloads_lock = threading.RLock()
 nodes_lock = threading.RLock()
+cache_refresh_lock = threading.Lock()
+cache_refresh_state: dict[str, str | None] = {
+    "status": "idle",
+    "message": "",
+    "updated_at": None,
+}
 
 
 def _get_nodes_snapshot() -> list[dict]:
@@ -183,7 +188,6 @@ def index():
                 logger.error(f"Error fetching remote models for index page: {data}")
 
     all_custom_args = get_all_custom_args(DATABASE_FILE)
-    all_custom_args_json = json.dumps(all_custom_args)
 
     proxy_url = litellm_manager.proxy_url if litellm_manager else None
     proxy_master_key = litellm_manager.master_key if litellm_manager else ""
@@ -207,7 +211,7 @@ def index():
         "index.html",
         models=local_models,
         contexts=_get_contexts_snapshot(),
-        all_custom_args_json=all_custom_args_json,
+        all_custom_args=all_custom_args,
         proxy_url=proxy_url,
         proxy_master_key=proxy_master_key,
         proxy_managed=proxy_managed,
@@ -222,12 +226,15 @@ def browse_models():
     """Displays the model database search/browse page."""
     search_query = request.args.get("q", "")
     models = search_models_db(search_query, DATABASE_FILE)
+    with cache_refresh_lock:
+        refresh_state = dict(cache_refresh_state)
 
     return render_template(
         "browse.html",
         models=models,
         search_query=search_query,
         nodes=_get_nodes_snapshot(),
+        cache_refresh_state=refresh_state,
     )
 
 
@@ -412,16 +419,44 @@ def model_status():
     )
 
 
-@app.route("/refresh_cache", methods=["POST"])
-def refresh_cache():
-    """Route to trigger the Hugging Face model cache refresh."""
+def _refresh_cache_worker() -> None:
+    """Runs the Hugging Face top-500 GGUF model scan in a background thread."""
     try:
         update_model_database(DATABASE_FILE)
-        flash("Model database refresh complete! Scanned top 500 GGUF repos.", "success")
+        with cache_refresh_lock:
+            cache_refresh_state["status"] = "completed"
+            cache_refresh_state["message"] = "Model database refresh complete! Scanned top 500 GGUF repos."
+            cache_refresh_state["updated_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     except Exception as e:
         logger.error(f"Error refreshing cache: {e}")
-        flash(f"Error refreshing cache: {e}. Check console for details.", "error")
+        with cache_refresh_lock:
+            cache_refresh_state["status"] = "failed"
+            cache_refresh_state["message"] = f"Error refreshing cache: {e}"
+            cache_refresh_state["updated_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+@app.route("/refresh_cache", methods=["POST"])
+def refresh_cache():
+    """Route to trigger the Hugging Face model cache refresh in the background."""
+    with cache_refresh_lock:
+        if cache_refresh_state["status"] == "running":
+            flash("A model cache refresh is already in progress.", "success")
+            return redirect(url_for("browse_models"))
+        cache_refresh_state["status"] = "running"
+        cache_refresh_state["message"] = "Refreshing model cache (top 500 GGUF repos) in the background..."
+        cache_refresh_state["updated_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    thread = threading.Thread(target=_refresh_cache_worker, daemon=True)
+    thread.start()
+    flash("Model cache refresh started in the background.", "success")
     return redirect(url_for("browse_models"))
+
+
+@app.route("/api/refresh_cache_status")
+def api_refresh_cache_status():
+    """Returns the current status of the background model cache refresh."""
+    with cache_refresh_lock:
+        return jsonify(dict(cache_refresh_state))
 
 
 @app.route("/download", methods=["POST"])

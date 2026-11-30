@@ -223,7 +223,7 @@
         </div>
     </div>
     <script>
-        const allArgs = {{ all_custom_args_json | safe }};
+        const allArgs = {{ all_custom_args | tojson }};
         const modelSelect = document.getElementById('model_file');
         const customArgsInput = document.getElementById('custom_args');
 

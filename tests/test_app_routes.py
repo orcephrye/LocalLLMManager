@@ -1,3 +1,4 @@
+import threading
 from unittest.mock import patch
 
 import pytest
@@ -91,3 +92,48 @@ def test_remote_api_and_security_guards(client):
         assert client.get("/api/estimate_vram?filename=../../etc/passwd&node_id=1").status_code == 400
         assert not mock_agent.called
         assert not mock_ssh.called
+
+
+def test_index_escapes_script_tag_in_custom_args(client):
+    with patch("app.get_all_custom_args", return_value={"evil.gguf": "</script><script>alert(1)</script>"}):
+        resp = client.get("/")
+        assert resp.status_code == 200
+        html = resp.get_data(as_text=True)
+        assert "</script><script>alert(1)</script>" not in html
+        assert "\\u003c/script\\u003e" in html
+
+
+def test_refresh_cache_runs_in_background_and_reports_status(client):
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_scan(_db_file):
+        started.set()
+        release.wait(timeout=5)
+
+    with app.cache_refresh_lock:
+        app.cache_refresh_state.update({"status": "idle", "message": "", "updated_at": None})
+
+    with patch("app.update_model_database", side_effect=slow_scan) as mock_scan:
+        resp = client.post("/refresh_cache")
+        assert resp.status_code == 302
+        assert started.wait(timeout=2)
+
+        # Status should report running, and duplicate POST should not spawn a second scan
+        st = client.get("/api/refresh_cache_status").get_json()
+        assert st["status"] == "running"
+
+        resp_dup = client.post("/refresh_cache")
+        assert resp_dup.status_code == 302
+        assert mock_scan.call_count == 1
+
+        release.set()
+
+    # Wait briefly for daemon thread to finish
+    for _ in range(50):
+        st = client.get("/api/refresh_cache_status").get_json()
+        if st["status"] == "completed":
+            break
+        threading.Event().wait(0.02)
+
+    assert st["status"] == "completed"

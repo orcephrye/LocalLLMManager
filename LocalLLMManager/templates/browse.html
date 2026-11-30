@@ -53,9 +53,16 @@
           {% endif %}
         {% endwith %}
 
+        <div id="cache-refresh-banner" class="flash {% if cache_refresh_state.status == 'failed' %}error{% else %}success{% endif %}" style="{% if cache_refresh_state.status == 'idle' %}display: none;{% endif %}">
+            <span id="cache-refresh-message">{{ cache_refresh_state.message }}</span>
+            {% if cache_refresh_state.updated_at %}<small id="cache-refresh-time"> ({{ cache_refresh_state.updated_at }})</small>{% else %}<small id="cache-refresh-time"></small>{% endif %}
+        </div>
+
         <div class="search-bar">
             <form action="/refresh_cache" method="POST" style="margin:0;" id="refreshCacheForm">
-                <button type="submit" class="button-secondary">Refresh Cache (Top 500 Repos)</button>
+                <button type="submit" id="refreshCacheBtn" class="button-secondary" {% if cache_refresh_state.status == 'running' %}disabled{% endif %}>
+                    {% if cache_refresh_state.status == 'running' %}Refreshing Cache...{% else %}Refresh Cache (Top 500 Repos){% endif %}
+                </button>
             </form>
             <form action="/browse" method="GET" style="margin:0; display:flex; flex-grow:1;">
                 <input type="text" name="q" placeholder="Search by repo, filename, or quantization..." value="{{ search_query }}">
@@ -150,13 +157,43 @@
             });
         });
 
-        // When the user clicks on the refresh cache button, open the modal
-        if (refreshCacheForm) {
-             refreshCacheForm.addEventListener("submit", function(event) {
-                modalMessage.textContent = "Refreshing model cache... This may take a few minutes.";
-                modal.style.display = "block";
-            });
-        }
+        // Poll background cache refresh status while running
+        (function initCacheRefreshPolling() {
+            const initialStatus = {{ cache_refresh_state.status | tojson }};
+            const banner = document.getElementById("cache-refresh-banner");
+            const msgEl = document.getElementById("cache-refresh-message");
+            const timeEl = document.getElementById("cache-refresh-time");
+            const btn = document.getElementById("refreshCacheBtn");
+
+            if (initialStatus !== "running") return;
+
+            const pollTimer = setInterval(async () => {
+                try {
+                    const resp = await fetch("/api/refresh_cache_status");
+                    if (!resp.ok) return;
+                    const data = await resp.json();
+                    if (banner) {
+                        banner.style.display = "block";
+                        banner.className = "flash " + (data.status === "failed" ? "error" : "success");
+                    }
+                    if (msgEl) msgEl.textContent = data.message || "";
+                    if (timeEl) timeEl.textContent = data.updated_at ? ` (${data.updated_at})` : "";
+
+                    if (data.status !== "running") {
+                        clearInterval(pollTimer);
+                        if (btn) {
+                            btn.disabled = false;
+                            btn.textContent = "Refresh Cache (Top 500 Repos)";
+                        }
+                        if (data.status === "completed") {
+                            window.location.reload();
+                        }
+                    }
+                } catch (err) {
+                    console.error("Failed to poll cache refresh status:", err);
+                }
+            }, 3000);
+        })();
 
 
         // When the user clicks on <span> (x), close the modal
