@@ -36,7 +36,6 @@ DATABASE_FILE = os.path.join(os.path.dirname(__file__), "models.db")
 
 # Initialize Flask app
 app = Flask(__name__)
-app.secret_key = "123qazabcwsx098"
 
 
 litellm_manager: LiteLLMManager | None = None
@@ -49,6 +48,15 @@ STARTING_PORT = 8100
 MULTI_PART_REGEX = re.compile(r"\d{5}-of-\d{5}.gguf$")
 
 
+def _restrict_env_permissions(env_path):
+    """Restricts .env file permissions to owner read/write (0o600) on POSIX systems."""
+    if os.name == 'posix' and os.path.exists(env_path):
+        try:
+            os.chmod(env_path, 0o600)
+        except OSError as e:
+            print(f"WARNING: Could not set permissions on {env_path}: {e}")
+
+
 def check_default_env():
     env_path = os.path.join(os.path.abspath(APP_DIR), '.env')
 
@@ -57,6 +65,8 @@ def check_default_env():
             "# --- LocalLLMManager Environment Variables ---\n\n"
             "# Path to llama-server executable\n"
             "# LLAMA_BIN_PATH=\n\n"
+            "# Flask session secret key (auto-generated on first run)\n"
+            f"APP_SECRET_KEY={secrets.token_hex(32)}\n\n"
             "# Host for the main web application\n"
             "# Default: 0.0.0.0 (listens on all available network interfaces)\n"
             "APP_HOST=0.0.0.0\n\n"
@@ -106,13 +116,14 @@ def check_default_env():
         try:
             with open(env_path, 'w') as f:
                 f.write(default_env_content)
+            _restrict_env_permissions(env_path)
             print(f"INFO: No .env file found. Created a default .env file at {env_path}")
         except Exception as e:
             print(f"WARNING: Failed to create default .env file at {env_path}: {e}")
 
 
-def ensure_litellm_env_keys():
-    """Ensures LITELLM_MASTER_KEY and LITELLM_SALT_KEY exist in .env for upgrades from older versions."""
+def ensure_env_secrets():
+    """Ensures APP_SECRET_KEY, LITELLM_MASTER_KEY, and LITELLM_SALT_KEY exist in .env."""
     env_path = os.path.join(os.path.abspath(APP_DIR), '.env')
     if not os.path.exists(env_path):
         return
@@ -122,23 +133,29 @@ def ensure_litellm_env_keys():
             content = f.read()
 
         additions = []
+        if not re.search(r'^\s*APP_SECRET_KEY\s*=', content, re.MULTILINE):
+            additions.append(f"APP_SECRET_KEY={secrets.token_hex(32)}")
         if not re.search(r'^\s*LITELLM_MASTER_KEY\s*=', content, re.MULTILINE):
             additions.append(f"LITELLM_MASTER_KEY=sk-llm-{secrets.token_hex(16)}")
         if not re.search(r'^\s*LITELLM_SALT_KEY\s*=', content, re.MULTILINE):
             additions.append(f"LITELLM_SALT_KEY=sk-salt-{secrets.token_hex(16)}")
 
         if additions:
-            prefix = "\n\n# --- LiteLLM Proxy Configuration (auto-generated) ---\n"
+            prefix = "\n\n# --- Auto-generated Secrets ---\n"
             with open(env_path, 'a') as f:
                 f.write(prefix + "\n".join(additions) + "\n")
-            print(f"INFO: Added auto-generated LiteLLM key(s) to {env_path}")
+            print(f"INFO: Added auto-generated secret(s) to {env_path}")
+
+        _restrict_env_permissions(env_path)
     except Exception as e:
-        print(f"WARNING: Failed to ensure LiteLLM keys in {env_path}: {e}")
+        print(f"WARNING: Failed to ensure secrets in {env_path}: {e}")
 
 
 check_default_env()
-ensure_litellm_env_keys()
+ensure_env_secrets()
 load_dotenv(os.path.join(APP_DIR, '.env'))
+
+app.secret_key = os.getenv("APP_SECRET_KEY") or secrets.token_hex(32)
 
 LLAMA_BIN_PATH = os.getenv("LLAMA_BIN_PATH", "")
 LLAMA_SERVER_CMD = str(pathlib.Path(LLAMA_BIN_PATH).joinpath('llama-server'))
@@ -219,6 +236,14 @@ def load_nodes_config(use_local_node_flag=None):
         })
         
     return nodes
+
+
+def build_remote_python_cmd(script, *args, use_venv=True):
+    """Builds a safely shell-quoted remote `python3 -c` command passing dynamic values via sys.argv."""
+    python_bin = '"$HOME"/LocalLLMManager/.venv/bin/python3' if use_venv else 'python3'
+    parts = [python_bin, "-c", shlex.quote(script)]
+    parts.extend(shlex.quote(str(arg)) for arg in args)
+    return " ".join(parts)
 
 
 def run_ssh_command(node, command, timeout=60):
@@ -348,7 +373,7 @@ def setup_remote_node(node):
         'if [ ! -d "$HOME/LocalLLMManager" ]; then '
         'git clone https://github.com/orcephrye/LocalLLMManager.git "$HOME"/LocalLLMManager; '
         'else '
-        'cd "$HOME"/LocalLLMManager && git reset --hard HEAD && git pull; '
+        'cd "$HOME"/LocalLLMManager && (git pull --ff-only || true); '
         'fi'
     )
     rc, stdout, stderr = run_ssh_command(node, clone_cmd)
@@ -462,7 +487,7 @@ def get_node_devices(node_or_id):
     else:
         llama_server_cmd = "llama-server"
 
-    devices_cmd = f"{llama_server_cmd} --list-devices"
+    devices_cmd = f"{shlex.quote(llama_server_cmd)} --list-devices"
     rc, stdout, stderr = run_ssh_command(node, devices_cmd)
 
     if rc != 0:
@@ -1036,10 +1061,16 @@ def get_disk_space_info():
         }
 
 
-def is_path_in_model_dir(path):
+def is_path_in_model_dir(path, base_dir=None):
+    if not path:
+        return False
+    target_base = base_dir if base_dir is not None else MODEL_DIR
     abs_path = os.path.abspath(path)
-    abs_model_dir = os.path.abspath(MODEL_DIR)
-    return abs_path.startswith(abs_model_dir) and abs_path != abs_model_dir
+    abs_base = os.path.abspath(target_base)
+    try:
+        return os.path.commonpath([abs_path, abs_base]) == abs_base and abs_path != abs_base
+    except ValueError:
+        return False
 
 
 def delete_local_file(file_path):
@@ -1105,11 +1136,12 @@ def index():
             local_models = get_local_models()
         else:
             try:
-                cmd_repos = (
-                    f'"$HOME"/LocalLLMManager/.venv/bin/python3 -c "'
-                    f'import sys, json; sys.path.append(\'$HOME/LocalLLMManager/LocalLLMManager\'); '
-                    f'import app; app.MODEL_DIR=\'{first_active_node["model_dir"]}\'; '
-                    f'print(json.dumps(app.get_local_models()))"'
+                cmd_repos = build_remote_python_cmd(
+                    "import os, sys, json; "
+                    "sys.path.append(os.path.expanduser('~/LocalLLMManager/LocalLLMManager')); "
+                    "import app; app.MODEL_DIR = sys.argv[1]; "
+                    "print(json.dumps(app.get_local_models()))",
+                    first_active_node["model_dir"],
                 )
                 rc, stdout, _ = run_ssh_command(first_active_node, cmd_repos)
                 if rc == 0:
@@ -1186,11 +1218,12 @@ def manage_local_models():
         disk_info = get_disk_space_info()
     else:
         # Fetch remote repos
-        cmd_repos = (
-            f'"$HOME"/LocalLLMManager/.venv/bin/python3 -c "'
-            f'import sys, json; sys.path.append(\'$HOME/LocalLLMManager/LocalLLMManager\'); '
-            f'import app; app.MODEL_DIR=\'{node["model_dir"]}\'; '
-            f'print(json.dumps(app.get_local_repos_and_files()))"'
+        cmd_repos = build_remote_python_cmd(
+            "import os, sys, json; "
+            "sys.path.append(os.path.expanduser('~/LocalLLMManager/LocalLLMManager')); "
+            "import app; app.MODEL_DIR = sys.argv[1]; "
+            "print(json.dumps(app.get_local_repos_and_files()))",
+            node["model_dir"],
         )
         rc_repos, stdout_repos, stderr_repos = run_ssh_command(node, cmd_repos)
         if rc_repos == 0:
@@ -1205,11 +1238,12 @@ def manage_local_models():
             flash(f"Failed to load remote models list: {stderr_repos.strip()}", "error")
             
         # Fetch remote disk space
-        cmd_disk = (
-            f'"$HOME"/LocalLLMManager/.venv/bin/python3 -c "'
-            f'import sys, json; sys.path.append(\'$HOME/LocalLLMManager/LocalLLMManager\'); '
-            f'import app; app.MODEL_DIR=\'{node["model_dir"]}\'; '
-            f'print(json.dumps(app.get_disk_space_info()))"'
+        cmd_disk = build_remote_python_cmd(
+            "import os, sys, json; "
+            "sys.path.append(os.path.expanduser('~/LocalLLMManager/LocalLLMManager')); "
+            "import app; app.MODEL_DIR = sys.argv[1]; "
+            "print(json.dumps(app.get_disk_space_info()))",
+            node["model_dir"],
         )
         rc_disk, stdout_disk, _ = run_ssh_command(node, cmd_disk)
         if rc_disk == 0:
@@ -1261,17 +1295,23 @@ def delete_file_route():
         else:
             flash(f"Error deleting file: {message}", "error")
     else:
-        # Delete file remotely via SSH by invoking python code on the remote machine
-        cmd_delete = (
-            f'"$HOME"/LocalLLMManager/.venv/bin/python3 -c "'
-            f'import sys; sys.path.append(\'$HOME/LocalLLMManager/LocalLLMManager\'); '
-            f'import app; app.MODEL_DIR=\'{node["model_dir"]}\'; '
-            f'success, msg = app.delete_local_file(\'{file_path}\'); '
-            f'print(f\'SUCCESS: {msg}\' if success else f\'ERROR: {msg}\')"'
+        if not is_path_in_model_dir(file_path, base_dir=node["model_dir"]):
+            flash("Invalid file path.", "error")
+            return redirect(url_for('manage_local_models', node_id=node_id_str))
+
+        # Delete file remotely via SSH using safely quoted sys.argv arguments
+        cmd_delete = build_remote_python_cmd(
+            "import os, sys; "
+            "sys.path.append(os.path.expanduser('~/LocalLLMManager/LocalLLMManager')); "
+            "import app; app.MODEL_DIR = sys.argv[1]; target = sys.argv[2]; "
+            "success, msg = (app.delete_local_file(target) if app.is_path_in_model_dir(target, app.MODEL_DIR) else (False, 'Invalid file path.')); "
+            "print(f'SUCCESS: {msg}' if success else f'ERROR: {msg}')",
+            node["model_dir"],
+            file_path,
         )
         rc, stdout, stderr = run_ssh_command(node, cmd_delete)
         if rc == 0:
-            out = stdout.strip()
+            out = next((l.strip() for l in reversed(stdout.strip().splitlines()) if l.strip()), "")
             if out.startswith("SUCCESS:"):
                 flash(out.replace("SUCCESS:", "").strip(), "success")
             else:
@@ -1313,17 +1353,23 @@ def delete_repo_route():
         else:
             flash(f"Error deleting repository: {message}", "error")
     else:
-        # Delete repo remotely via SSH by invoking python code on the remote machine
-        cmd_delete = (
-            f'"$HOME"/LocalLLMManager/.venv/bin/python3 -c "'
-            f'import sys; sys.path.append(\'$HOME/LocalLLMManager/LocalLLMManager\'); '
-            f'import app; app.MODEL_DIR=\'{node["model_dir"]}\'; '
-            f'success, msg = app.delete_local_repo(\'{repo_path}\'); '
-            f'print(f\'SUCCESS: {msg}\' if success else f\'ERROR: {msg}\')"'
+        if not is_path_in_model_dir(repo_path, base_dir=node["model_dir"]):
+            flash("Invalid repository path.", "error")
+            return redirect(url_for('manage_local_models', node_id=node_id_str))
+
+        # Delete repo remotely via SSH using safely quoted sys.argv arguments
+        cmd_delete = build_remote_python_cmd(
+            "import os, sys; "
+            "sys.path.append(os.path.expanduser('~/LocalLLMManager/LocalLLMManager')); "
+            "import app; app.MODEL_DIR = sys.argv[1]; target = sys.argv[2]; "
+            "success, msg = (app.delete_local_repo(target) if app.is_path_in_model_dir(target, app.MODEL_DIR) else (False, 'Invalid repository path.')); "
+            "print(f'SUCCESS: {msg}' if success else f'ERROR: {msg}')",
+            node["model_dir"],
+            repo_path,
         )
         rc, stdout, stderr = run_ssh_command(node, cmd_delete)
         if rc == 0:
-            out = stdout.strip()
+            out = next((l.strip() for l in reversed(stdout.strip().splitlines()) if l.strip()), "")
             if out.startswith("SUCCESS:"):
                 flash(out.replace("SUCCESS:", "").strip(), "success")
             else:
@@ -1630,15 +1676,21 @@ def load_model():
         flash("Invalid node selection.", "error")
         return redirect(url_for('index'))
 
-    # Check if model exists on the target node
+    # Check if model exists on the target node and stays within model_dir
     if node["is_local"]:
         model_path = os.path.join(MODEL_DIR, model_file)
+        if not is_path_in_model_dir(model_path, base_dir=MODEL_DIR):
+            flash("Invalid model file path.", "error")
+            return redirect(url_for('index'))
         if not os.path.exists(model_path):
             flash(f"Model file not found: {model_file}", "error")
             return redirect(url_for('index'))
     else:
         remote_model_path = os.path.join(node["model_dir"], model_file)
-        check_file_cmd = f'[ -f "{remote_model_path}" ]'
+        if not is_path_in_model_dir(remote_model_path, base_dir=node["model_dir"]):
+            flash("Invalid model file path.", "error")
+            return redirect(url_for('index'))
+        check_file_cmd = f'[ -f {shlex.quote(remote_model_path)} ]'
         rc_f, _, _ = run_ssh_command(node, check_file_cmd)
         if rc_f != 0:
             flash(f"Model file not found on remote node {node['host']}: {model_file}", "error")
@@ -1690,11 +1742,12 @@ def load_model():
                     break
     else:
         model_dir_remote = os.path.dirname(remote_model_path)
-        cmd_mmproj = (
-            f'python3 -c "import os; '
-            f'd=\'{model_dir_remote}\'; '
-            f'print(next((f for f in os.listdir(d) if f.startswith(\'mmproj\') and f.endswith(\'.gguf\')), \'\') '
-            f'if os.path.exists(d) else \'\')"'
+        cmd_mmproj = build_remote_python_cmd(
+            "import os, sys; d = sys.argv[1]; "
+            "print(next((f for f in os.listdir(d) if f.startswith('mmproj') and f.endswith('.gguf')), '') "
+            "if os.path.exists(d) else '')",
+            model_dir_remote,
+            use_venv=False,
         )
         rc_mm, stdout_mm, _ = run_ssh_command(node, cmd_mmproj)
         mmproj_filename = stdout_mm.strip()
@@ -1808,14 +1861,14 @@ def load_model():
             remote_bin = str(pathlib.Path(node["llama_bin_path"]).joinpath('llama-server'))
             log_file = f"~/LocalLLMManager/llama_server_{remote_port}.log"
             
-            # Construct the remote llama-server run command
+            # Construct the remote llama-server run command (every arg shell-quoted)
             run_cmd_parts = [
-                remote_bin,
+                shlex.quote(remote_bin),
                 "-m", shlex.quote(remote_model_path),
                 "--host", "0.0.0.0",
                 "--port", str(remote_port)
             ]
-            run_cmd_parts.extend(custom_args)
+            run_cmd_parts.extend(shlex.quote(arg) for arg in custom_args)
             
             run_cmd = " ".join(run_cmd_parts) + f" > {log_file} 2>&1 & echo $!"
             logger.info(f"Launching remote llama-server on Node {node['id']} ({node['host']}): {run_cmd}")
@@ -2001,11 +2054,12 @@ def api_node_models():
         if node["is_local"]:
             return jsonify(get_local_models())
         else:
-            cmd = (
-                f'"$HOME"/LocalLLMManager/.venv/bin/python3 -c "'
-                f'import sys, json; sys.path.append(\'$HOME/LocalLLMManager/LocalLLMManager\'); '
-                f'import app; app.MODEL_DIR=\'{node["model_dir"]}\'; '
-                f'print(json.dumps(app.get_local_models()))"'
+            cmd = build_remote_python_cmd(
+                "import os, sys, json; "
+                "sys.path.append(os.path.expanduser('~/LocalLLMManager/LocalLLMManager')); "
+                "import app; app.MODEL_DIR = sys.argv[1]; "
+                "print(json.dumps(app.get_local_models()))",
+                node["model_dir"],
             )
             rc, stdout, stderr = run_ssh_command(node, cmd)
             if rc != 0:
@@ -2112,7 +2166,8 @@ def update_nodes_env(remote_nodes):
             
     with open(env_path, 'w') as f:
         f.writelines(new_lines)
-        
+
+    _restrict_env_permissions(env_path)
     load_dotenv(env_path, override=True)
 
 
@@ -2279,6 +2334,8 @@ def estimate_vram_route():
 
     if node["is_local"]:
         model_path = os.path.join(MODEL_DIR, filename)
+        if not is_path_in_model_dir(model_path, base_dir=MODEL_DIR):
+            return jsonify({"error": "Invalid model file path"}), 400
         if not os.path.exists(model_path):
             return jsonify({"error": "Model file not found"}), 404
 
@@ -2291,16 +2348,16 @@ def estimate_vram_route():
             return jsonify({"error": str(e)}), 500
     else:
         remote_model_path = os.path.join(node["model_dir"], filename)
-        cmd_est = (
-            f'"$HOME"/LocalLLMManager/.venv/bin/python3 -c '
-            + shlex.quote(
-                f"import sys, os, json; "
-                f"sys.path.append(os.path.expanduser('~/LocalLLMManager/LocalLLMManager')); "
-                f"from ggufvramestimator import run_estimator; "
-                f"p = {remote_model_path!r}; "
-                f"assert os.path.exists(p), 'Model file not found'; "
-                f"print(json.dumps(run_estimator(p, [16384], 2)))"
-            )
+        if not is_path_in_model_dir(remote_model_path, base_dir=node["model_dir"]):
+            return jsonify({"error": "Invalid model file path"}), 400
+        cmd_est = build_remote_python_cmd(
+            "import sys, os, json; "
+            "sys.path.append(os.path.expanduser('~/LocalLLMManager/LocalLLMManager')); "
+            "from ggufvramestimator import run_estimator; "
+            "p = sys.argv[1]; "
+            "assert os.path.exists(p), 'Model file not found'; "
+            "print(json.dumps(run_estimator(p, [16384], 2)))",
+            remote_model_path,
         )
         rc, stdout, stderr = run_ssh_command(node, cmd_est, timeout=30)
         if rc != 0:
