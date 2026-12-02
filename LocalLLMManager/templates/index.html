@@ -82,10 +82,21 @@
             </div>
             <div id="download-card-content" style="padding: 0 1.5rem 1.5rem 1.5rem; display: block; border-top: 1px solid var(--border-color); padding-top: 1.5rem;">
                 <form action="/download" method="POST" class="download-form">
-                    <label for="repo_id">Hugging Face Repo ID:</label>
-                    <input type="text" id="repo_id" name="repo_id" placeholder="e.g., unsloth/gemma-4-31B-it-GGUF">
-                    <label for="quant_tag">Quant Tag:</label>
-                    <input type="text" id="quant_tag" name="quant_tag" placeholder="e.g., UD-Q4_K_XL">
+                    <label for="repo_id">Hugging Face Repo ID (supports <code>repo:quant</code>):</label>
+                    <div style="display: flex; gap: 10px; align-items: stretch; margin-bottom: 1rem;">
+                        <input type="text" id="repo_id" name="repo_id" placeholder="e.g., unsloth/gemma-4-E2B-it-GGUF or repo:UD-Q4_K_XL" style="margin-bottom: 0; flex: 1;">
+                        <button type="button" id="fetch-quants-btn" onclick="fetchRepoQuants()" class="button-secondary" style="white-space: nowrap; width: auto; margin-top: 0;">Fetch Quants</button>
+                    </div>
+
+                    <div id="quant-picker-container" style="display: none; margin-bottom: 1rem;">
+                        <label for="quant_select">Available Quants:</label>
+                        <select id="quant_select" onchange="onQuantSelectChange(this.value)"></select>
+                    </div>
+
+                    <div id="companion-files-preview" style="display: none; background: var(--container-bg); padding: 10px 12px; border-radius: 6px; margin-bottom: 1rem; border: 1px solid var(--border-color); font-size: 0.88rem;"></div>
+
+                    <label for="quant_tag">Quant Tag (optional — defaults to Q4_K_M or first available):</label>
+                    <input type="text" id="quant_tag" name="quant_tag" placeholder="e.g., UD-Q4_K_XL (all shards + mmproj/mtp downloaded automatically)">
 
                     <label>Select Target Nodes:</label>
                     <div style="display: flex; flex-direction: column; gap: 8px; margin-bottom: 1.25rem;">
@@ -178,6 +189,13 @@
                         </div>
                     </div>
 
+                    <div id="mtp-option-container" style="margin-bottom: 1rem;">
+                        <label id="mtp-checkbox-label" style="font-weight: normal; display: flex; align-items: center; gap: 8px; margin-bottom: 0; opacity: 0.6; cursor: not-allowed;">
+                            <input type="checkbox" id="enable_mtp" name="enable_mtp" value="1" disabled>
+                            <span><strong>Enable MTP</strong> <small id="mtp-status-text" style="color: var(--text-muted);">(Not available for this model)</small></span>
+                        </label>
+                    </div>
+
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 1rem;">
                         <label for="custom_args" style="margin-bottom: 0;">Custom llama-server arguments:</label>
                         <button type="button" id="showHelpBtn" class="button-small" style="background-color: #7f8c8d; border: none;">Show Help</button>
@@ -230,6 +248,23 @@
         const vramInfoDiv = document.getElementById('vram-info');
         const infoTrainCtx = document.getElementById('info-train-ctx');
         const infoVram16k = document.getElementById('info-vram-16k');
+        const enableMtpCheckbox = document.getElementById('enable_mtp');
+        const mtpCheckboxLabel = document.getElementById('mtp-checkbox-label');
+        const mtpStatusText = document.getElementById('mtp-status-text');
+
+        function resetMtpOption(statusText) {
+            if (enableMtpCheckbox) {
+                enableMtpCheckbox.checked = false;
+                enableMtpCheckbox.disabled = true;
+            }
+            if (mtpCheckboxLabel) {
+                mtpCheckboxLabel.style.opacity = '0.6';
+                mtpCheckboxLabel.style.cursor = 'not-allowed';
+            }
+            if (mtpStatusText) {
+                mtpStatusText.textContent = statusText || '(Not available for this model)';
+            }
+        }
 
         function updateCustomArgs() {
             if (!modelSelect) return; // Guard against no models
@@ -244,6 +279,7 @@
                 vramInfoDiv.style.display = 'block';
                 infoTrainCtx.textContent = '...';
                 infoVram16k.textContent = '...';
+                resetMtpOption('(Checking...)');
 
                 const nodeSelect = document.getElementById('load_node_select');
                 const selectedNodeId = nodeSelect ? nodeSelect.value : '0';
@@ -271,8 +307,30 @@
                         infoTrainCtx.textContent = 'Error';
                         infoVram16k.textContent = 'Error';
                     });
+
+                fetch(`/api/model_capabilities?filename=${encodeURIComponent(selectedModel)}&node_id=${encodeURIComponent(selectedNodeId)}`)
+                    .then(res => res.json())
+                    .then(cap => {
+                        if (cap && cap.mtp_supported) {
+                            if (enableMtpCheckbox) enableMtpCheckbox.disabled = false;
+                            if (mtpCheckboxLabel) {
+                                mtpCheckboxLabel.style.opacity = '1';
+                                mtpCheckboxLabel.style.cursor = 'pointer';
+                            }
+                            if (mtpStatusText) {
+                                mtpStatusText.textContent = cap.mtp_file ? `(${cap.mtp_file})` : '(Available)';
+                            }
+                        } else {
+                            resetMtpOption('(Not available for this model)');
+                        }
+                    })
+                    .catch(err => {
+                        console.error('Error checking model capabilities:', err);
+                        resetMtpOption('(Not available for this model)');
+                    });
             } else {
                 vramInfoDiv.style.display = 'none';
+                resetMtpOption('(Select a model)');
             }
         }
 
@@ -288,6 +346,105 @@
             checkboxes.forEach(cb => {
                 cb.checked = masterCheckbox.checked;
             });
+        }
+
+        function onQuantSelectChange(val) {
+            const quantInput = document.getElementById('quant_tag');
+            if (quantInput && val) {
+                quantInput.value = val;
+            }
+        }
+
+        async function fetchRepoQuants() {
+            const repoInput = document.getElementById('repo_id');
+            const quantInput = document.getElementById('quant_tag');
+            const pickerContainer = document.getElementById('quant-picker-container');
+            const quantSelect = document.getElementById('quant_select');
+            const companionBox = document.getElementById('companion-files-preview');
+            const btn = document.getElementById('fetch-quants-btn');
+
+            const rawRepo = repoInput ? repoInput.value.trim() : '';
+            if (!rawRepo) {
+                alert('Please enter a Hugging Face Repo ID first.');
+                return;
+            }
+
+            if (btn) {
+                btn.disabled = true;
+                btn.textContent = 'Fetching...';
+            }
+            if (companionBox) companionBox.style.display = 'none';
+
+            try {
+                const resp = await fetch(`/api/repo_quants?repo_id=${encodeURIComponent(rawRepo)}`);
+                const data = await resp.json();
+                if (!resp.ok || data.error) {
+                    throw new Error(data.error || `HTTP ${resp.status}`);
+                }
+
+                if (repoInput && data.repo_id) {
+                    repoInput.value = data.repo_id;
+                }
+
+                quantSelect.innerHTML = '';
+                const quants = data.quants || [];
+                if (quants.length === 0) {
+                    pickerContainer.style.display = 'none';
+                    if (companionBox) {
+                        companionBox.style.display = 'block';
+                        companionBox.textContent = 'No GGUF quants found in this repository.';
+                    }
+                    return;
+                }
+
+                let preferredQuant = data.requested_quant || (quantInput ? quantInput.value.trim() : '') || '';
+                let selectedValue = '';
+
+                quants.forEach(q => {
+                    const opt = document.createElement('option');
+                    opt.value = q.quant;
+                    const partsLabel = q.num_parts === 1 ? '1 file' : `${q.num_parts} shards`;
+                    opt.textContent = `${q.quant} — ${q.total_size_str} (${partsLabel})`;
+                    quantSelect.appendChild(opt);
+                    if (preferredQuant && q.quant.toLowerCase() === preferredQuant.toLowerCase()) {
+                        selectedValue = q.quant;
+                    }
+                });
+
+                if (!selectedValue) {
+                    const q4km = quants.find(q => q.quant.toUpperCase() === 'Q4_K_M');
+                    selectedValue = q4km ? q4km.quant : quants[0].quant;
+                }
+
+                quantSelect.value = selectedValue;
+                if (quantInput) quantInput.value = selectedValue;
+                pickerContainer.style.display = 'block';
+
+                const companions = data.companions || {};
+                const compEntries = Object.entries(companions);
+                if (companionBox) {
+                    if (compEntries.length > 0) {
+                        const badges = compEntries
+                            .map(([k, v]) => `<strong>${escapeHtml(k.toUpperCase())}:</strong> <code>${escapeHtml(v)}</code>`)
+                            .join(' &nbsp;|&nbsp; ');
+                        companionBox.innerHTML = `<strong>Auto-included supporting files:</strong> ${badges}`;
+                    } else {
+                        companionBox.textContent = 'No extra supporting files (mmproj/mtp) detected for this repository.';
+                    }
+                    companionBox.style.display = 'block';
+                }
+            } catch (err) {
+                console.error('Failed to fetch repo quants:', err);
+                if (companionBox) {
+                    companionBox.style.display = 'block';
+                    companionBox.textContent = `Error fetching quants: ${err.message}`;
+                }
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.textContent = 'Fetch Quants';
+                }
+            }
         }
 
         function updateLoadModelsList(nodeId) {

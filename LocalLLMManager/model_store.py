@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import shutil
 
 from huggingface_hub import HfApi, hf_hub_download
@@ -7,6 +8,19 @@ from huggingface_hub import HfApi, hf_hub_download
 from config import MULTI_PART_REGEX
 
 logger = logging.getLogger(__name__)
+
+SHARD_SUFFIX_REGEX = re.compile(r"-\d{5}-of-\d{5}$", re.IGNORECASE)
+QUANT_LABEL_REGEX = re.compile(
+    r"(?:^|[-_.])("
+    r"(?:UD-)?"
+    r"(?:TQ[0-8]_[0-8]"
+    r"|IQ[0-8]_(?:XXS|XS|S|M|L|NL)"
+    r"|Q[0-8]_(?:K_(?:XXS|XS|S|M|L|XL)|K|[0-8])"
+    r"|MXFP4(?:_MOE)?"
+    r"|BF16|F16|F32)"
+    r")(?=$|[-_.])",
+    re.IGNORECASE,
+)
 
 
 def format_size(size_bytes: float | int | None) -> str:
@@ -32,8 +46,179 @@ def is_path_in_model_dir(path: str | None, base_dir: str) -> bool:
         return False
 
 
+def parse_repo_and_quant(repo_id: str, quant_tag: str | None = None) -> tuple[str, str | None]:
+    """Splits llama.cpp-style 'org/repo:QUANT' syntax into (repo_id, quant_tag)."""
+    cleaned_repo = (repo_id or "").strip()
+    cleaned_quant = (quant_tag or "").strip() or None
+    if ":" in cleaned_repo:
+        repo_part, quant_part = cleaned_repo.split(":", 1)
+        cleaned_repo = repo_part.strip()
+        if not cleaned_quant and quant_part.strip():
+            cleaned_quant = quant_part.strip()
+    return cleaned_repo, cleaned_quant
+
+
+def is_companion_gguf(rfilename: str) -> bool:
+    """Returns True if a GGUF path is a supporting sidecar (mmproj, mtp, dflash, eagle3)."""
+    norm = rfilename.replace("\\", "/").lower()
+    parts = norm.split("/")
+    base = parts[-1]
+    dirs = set(parts[:-1])
+
+    if "mmproj" in base or "mmproj" in dirs:
+        return True
+    if base.startswith(("mtp-", "mtp_", "mtp.")) or "mtp" in dirs or "-mtp-" in base or "-mtp." in base:
+        return True
+    if "dflash" in base or "dflash" in dirs:
+        return True
+    if "eagle3" in base or "eagle3" in dirs:
+        return True
+    return False
+
+
+def select_companion_files(sibling_names: list[str]) -> dict[str, str | None]:
+    """
+    Selects the best supporting companion GGUF file for each category
+    (mmproj, mtp, dflash, eagle3), matching llama.cpp's download behavior.
+    """
+    ggufs = [name for name in sibling_names if name.lower().endswith(".gguf")]
+    selected: dict[str, str | None] = {
+        "mmproj": None,
+        "mtp": None,
+        "dflash": None,
+        "eagle3": None,
+    }
+
+    # 1. mmproj: BF16 -> F16 -> F32 -> root mmproj -> any mmproj
+    mmproj_candidates = [n for n in ggufs if "mmproj" in os.path.basename(n).lower()]
+    if mmproj_candidates:
+        for preferred in ("mmproj-bf16.gguf", "mmproj-f16.gguf", "mmproj-f32.gguf"):
+            match = next((n for n in mmproj_candidates if os.path.basename(n).lower() == preferred), None)
+            if match:
+                selected["mmproj"] = match
+                break
+        if not selected["mmproj"]:
+            root_mm = [n for n in mmproj_candidates if "/" not in n]
+            selected["mmproj"] = sorted(root_mm or mmproj_candidates)[0]
+
+    # 2. mtp: root mtp*.gguf -> MTP/*Q8_0* -> MTP/*BF16* -> MTP/*F16* -> any mtp
+    mtp_candidates = [
+        n for n in ggufs
+        if (
+            os.path.basename(n).lower().startswith(("mtp-", "mtp_", "mtp."))
+            or "mtp" in n.lower().split("/")[:-1]
+            or "-mtp-" in os.path.basename(n).lower()
+            or "-mtp." in os.path.basename(n).lower()
+        )
+    ]
+    if mtp_candidates:
+        root_mtp = sorted(n for n in mtp_candidates if "/" not in n)
+        if root_mtp:
+            selected["mtp"] = root_mtp[0]
+        else:
+            for tag in ("q8_0", "bf16", "f16", "f32"):
+                match = next((n for n in sorted(mtp_candidates) if tag in os.path.basename(n).lower()), None)
+                if match:
+                    selected["mtp"] = match
+                    break
+            if not selected["mtp"]:
+                selected["mtp"] = sorted(mtp_candidates)[0]
+
+    # 3. dflash & eagle3 sidecars
+    for key in ("dflash", "eagle3"):
+        cands = [
+            n for n in ggufs
+            if key in os.path.basename(n).lower() or key in n.lower().split("/")[:-1]
+        ]
+        if cands:
+            root_cands = sorted(n for n in cands if "/" not in n)
+            selected[key] = (root_cands or sorted(cands))[0]
+
+    return selected
+
+
+def extract_quant_label(rfilename: str) -> str:
+    """Extracts a normalized GGUF quant label (e.g., UD-Q4_K_XL, Q4_K_M, Q8_0) from a repo file path."""
+    norm = rfilename.replace("\\", "/")
+    parts = norm.split("/")
+    base = parts[-1]
+    if base.lower().endswith(".gguf"):
+        base = base[:-5]
+    base_no_shard = SHARD_SUFFIX_REGEX.sub("", base)
+
+    matches = list(QUANT_LABEL_REGEX.finditer(base_no_shard))
+    if matches:
+        return matches[-1].group(1).upper()
+
+    # Check parent subfolder name (e.g., Q4_K_M/model-00001-of-00003.gguf)
+    for folder in reversed(parts[:-1]):
+        folder_matches = list(QUANT_LABEL_REGEX.finditer(folder))
+        if folder_matches:
+            return folder_matches[-1].group(1).upper()
+
+    return base_no_shard
+
+
+def group_repo_quants(repo_id: str, siblings: list) -> dict:
+    """
+    Groups Hugging Face repo_info siblings into quant buckets and detects companion files.
+    Each sibling is expected to have `.rfilename` and optional `.size`.
+    """
+    sibling_names = [getattr(s, "rfilename", "") for s in siblings if getattr(s, "rfilename", "")]
+    companions = select_companion_files(sibling_names)
+
+    quant_map: dict[str, dict] = {}
+    for sibling in siblings:
+        rfile = getattr(sibling, "rfilename", "")
+        if not rfile.lower().endswith(".gguf") or is_companion_gguf(rfile):
+            continue
+
+        quant = extract_quant_label(rfile)
+        size = getattr(sibling, "size", None) or 0
+        if quant not in quant_map:
+            quant_map[quant] = {
+                "quant": quant,
+                "files": [],
+                "num_parts": 0,
+                "total_size_bytes": 0,
+            }
+        quant_map[quant]["files"].append(rfile)
+        quant_map[quant]["total_size_bytes"] += size
+
+    quants = []
+    for entry in quant_map.values():
+        entry["files"].sort()
+        entry["num_parts"] = len(entry["files"])
+        entry["total_size_str"] = format_size(entry["total_size_bytes"]) if entry["total_size_bytes"] > 0 else "Unknown"
+        quants.append(entry)
+
+    quants.sort(key=lambda x: (x["total_size_bytes"] == 0, x["total_size_bytes"], x["quant"]))
+    return {
+        "repo_id": repo_id,
+        "quants": quants,
+        "companions": companions,
+    }
+
+
+def list_repo_quants(repo_id: str) -> tuple[dict | None, str | None]:
+    """Fetches a Hugging Face repo and returns grouped GGUF quants and companion files."""
+    clean_repo, _ = parse_repo_and_quant(repo_id)
+    if not clean_repo:
+        return None, "Repo ID is required."
+
+    api = HfApi()
+    try:
+        logger.info(f"Listing GGUF quants for repo: {clean_repo}")
+        repo_info = api.repo_info(clean_repo, files_metadata=True)
+        grouped = group_repo_quants(clean_repo, repo_info.siblings or [])
+        return grouped, None
+    except Exception as e:
+        logger.error(f"Error listing quants for repo {clean_repo}: {e}")
+        return None, str(e)
+
+
 def get_local_models(model_dir: str) -> list[str]:
-    """Finds all .gguf files in model_dir recursively (skipping mmproj and secondary split shards)."""
+    """Finds all primary .gguf files in model_dir recursively (skipping companion sidecars and secondary split shards)."""
     models = []
     if not os.path.exists(model_dir):
         return models
@@ -41,10 +226,10 @@ def get_local_models(model_dir: str) -> list[str]:
         dirs[:] = [d for d in dirs if not d.startswith(".")]
         for filename in files:
             if filename.endswith(".gguf"):
-                if "mmproj" in filename.lower():
-                    continue
                 rel_path = os.path.relpath(os.path.join(root, filename), model_dir)
                 rel_path = rel_path.replace(os.path.sep, "/")
+                if is_companion_gguf(rel_path):
+                    continue
                 if MULTI_PART_REGEX.findall(filename):
                     if "00001-of-" in filename:
                         models.append(rel_path)
@@ -151,7 +336,6 @@ def delete_local_repo(repo_dir: str, model_dir: str) -> tuple[bool, str]:
                 os.rmdir(os.path.join(root, d))
         os.rmdir(repo_dir)
 
-        # Clean up any empty parent directories up to model_dir
         abs_model_dir = os.path.abspath(model_dir)
         parent = os.path.dirname(repo_dir)
         while parent and os.path.abspath(parent) != abs_model_dir and len(os.path.abspath(parent)) > len(abs_model_dir):
@@ -169,16 +353,71 @@ def delete_local_repo(repo_dir: str, model_dir: str) -> tuple[bool, str]:
         return False, str(e)
 
 
-def find_mmproj_file(model_dir_path: str) -> str | None:
-    """Finds a companion mmproj*.gguf file in model_dir_path, preferring mmproj-BF16.gguf."""
-    if not os.path.exists(model_dir_path):
-        return None
-    bf16_path = os.path.join(model_dir_path, "mmproj-BF16.gguf")
-    if os.path.exists(bf16_path):
-        return bf16_path
-    for f in os.listdir(model_dir_path):
-        if f.startswith("mmproj") and f.endswith(".gguf"):
-            return os.path.join(model_dir_path, f)
+def find_mmproj_file(model_dir_path: str, stop_dir: str | None = None) -> str | None:
+    """
+    Finds a companion mmproj*.gguf file in model_dir_path, preferring mmproj-BF16.gguf.
+    If not found and stop_dir is provided, also checks the parent directory (for quant subfolders).
+    """
+    dirs_to_check = [model_dir_path]
+    if stop_dir:
+        parent = os.path.dirname(os.path.abspath(model_dir_path))
+        if is_path_in_model_dir(parent, stop_dir):
+            dirs_to_check.append(parent)
+
+    for search_dir in dirs_to_check:
+        if not os.path.exists(search_dir):
+            continue
+        bf16_path = os.path.join(search_dir, "mmproj-BF16.gguf")
+        if os.path.exists(bf16_path):
+            return bf16_path
+        for f in sorted(os.listdir(search_dir)):
+            if f.lower().startswith("mmproj") and f.lower().endswith(".gguf"):
+                return os.path.join(search_dir, f)
+    return None
+
+
+def find_mtp_file(model_dir_path: str, stop_dir: str | None = None) -> str | None:
+    """
+    Finds a companion MTP (Multi-Token Prediction) GGUF file in model_dir_path
+    (and its parent directory if inside stop_dir, for quant subfolders).
+    Priority: root mtp*.gguf -> MTP/ subfolder (Q8_0 -> BF16 -> F16 -> F32 -> first) -> any *-mtp*.gguf.
+    """
+    dirs_to_check = [model_dir_path]
+    if stop_dir:
+        parent = os.path.dirname(os.path.abspath(model_dir_path))
+        if is_path_in_model_dir(parent, stop_dir):
+            dirs_to_check.append(parent)
+
+    for search_dir in dirs_to_check:
+        if not os.path.exists(search_dir):
+            continue
+
+        entries = sorted(os.listdir(search_dir))
+        # 1. Root-level mtp*.gguf
+        for f in entries:
+            fl = f.lower()
+            if fl.startswith(("mtp-", "mtp_", "mtp.")) and fl.endswith(".gguf"):
+                return os.path.join(search_dir, f)
+
+        # 2. MTP/ subfolder
+        for d in entries:
+            if d.lower() == "mtp":
+                mtp_subdir = os.path.join(search_dir, d)
+                if os.path.isdir(mtp_subdir):
+                    sub_ggufs = sorted(f for f in os.listdir(mtp_subdir) if f.lower().endswith(".gguf"))
+                    for tag in ("q8_0", "bf16", "f16", "f32"):
+                        match = next((f for f in sub_ggufs if tag in f.lower()), None)
+                        if match:
+                            return os.path.join(mtp_subdir, match)
+                    if sub_ggufs:
+                        return os.path.join(mtp_subdir, sub_ggufs[0])
+
+        # 3. Any *-mtp*.gguf in directory
+        for f in entries:
+            fl = f.lower()
+            if ("-mtp-" in fl or "-mtp." in fl) and fl.endswith(".gguf"):
+                return os.path.join(search_dir, f)
+
     return None
 
 
@@ -215,97 +454,111 @@ def list_gguf_files(repo_id: str) -> tuple[list[str], str | None]:
         return [], str(e)
 
 
+def _download_and_symlink(repo_id: str, rfilename: str, target_dir: str) -> None:
+    """Downloads a single file via hf_hub_download and symlinks it under target_dir."""
+    dest_path = os.path.join(target_dir, rfilename)
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    if os.path.exists(dest_path) or os.path.islink(dest_path):
+        logger.info(f"File {rfilename} already exists at {dest_path}. Skipping download.")
+        return
+
+    logger.info(f"Downloading {rfilename} from {repo_id} to standard cache...")
+    cached_path = hf_hub_download(repo_id=repo_id, filename=rfilename)
+    if os.path.exists(dest_path) or os.path.islink(dest_path):
+        os.remove(dest_path)
+    os.symlink(cached_path, dest_path)
+
+
 def download_model_from_hf(
     repo_id: str,
     model_dir: str,
     filename: str | None = None,
     quant_tag: str | None = None,
-) -> tuple[bool, str, str | None]:
+) -> tuple[bool, str, list[str]]:
     """
-    Downloads a GGUF model and its companion mmproj files from Hugging Face.
-    Returns (success, filename_or_error, mmproj_filename_or_None).
+    Downloads all shards for a GGUF quant (or filename) plus all detected supporting
+    companion files (mmproj, mtp, dflash, eagle3) from Hugging Face.
+    Supports 'org/repo:QUANT' syntax in repo_id.
+    Returns (success, summary_or_error, list_of_companion_filenames).
     """
+    repo_id, quant_tag = parse_repo_and_quant(repo_id, quant_tag)
     if not repo_id:
-        return False, "Repo ID is required.", None
+        return False, "Repo ID is required.", []
 
     try:
         api = HfApi()
+        repo_info = api.repo_info(repo_id, files_metadata=True)
+        grouped = group_repo_quants(repo_id, repo_info.siblings or [])
+        quants = grouped["quants"]
+        companions = grouped["companions"]
 
-        if not filename and quant_tag:
-            repo_info = api.repo_info(repo_id)
-            matching_files = [
-                sibling.rfilename
-                for sibling in repo_info.siblings
-                if sibling.rfilename.endswith(".gguf")
-                and "mmproj" not in sibling.rfilename.lower()
-                and quant_tag.lower() in sibling.rfilename.lower()
-            ]
-            if not matching_files:
-                return False, f"No GGUF file matching quantization tag '{quant_tag}' found in repo '{repo_id}'.", None
+        files_to_download: list[str] = []
+        download_label = ""
 
-            filename = matching_files[0]
-            for mf in matching_files:
-                if quant_tag in mf:
-                    filename = mf
-                    break
+        if filename:
+            # Find the quant group containing this filename so all split shards are downloaded
+            matched_group = next((q for q in quants if filename in q["files"]), None)
+            if matched_group:
+                files_to_download = list(matched_group["files"])
+                download_label = (
+                    f"{matched_group['quant']} ({len(files_to_download)} files)"
+                    if len(files_to_download) > 1
+                    else files_to_download[0]
+                )
+            else:
+                files_to_download = [filename]
+                download_label = filename
+        else:
+            if not quants:
+                return False, f"No GGUF model files found in repo '{repo_id}'.", []
 
-        if not filename:
-            return False, "Filename or Quant Tag is required.", None
+            selected_group = None
+            if quant_tag:
+                # 1. Exact case-insensitive quant label match
+                selected_group = next((q for q in quants if q["quant"].lower() == quant_tag.lower()), None)
+                # 2. Substring match on quant label or filenames
+                if not selected_group:
+                    selected_group = next(
+                        (
+                            q
+                            for q in quants
+                            if quant_tag.lower() in q["quant"].lower()
+                            or any(quant_tag.lower() in f.lower() for f in q["files"])
+                        ),
+                        None,
+                    )
+                if not selected_group:
+                    return False, f"No GGUF quant matching '{quant_tag}' found in repo '{repo_id}'.", []
+            else:
+                # Default to Q4_K_M if available, else first quant (matches llama download -hf)
+                selected_group = next((q for q in quants if q["quant"].upper() == "Q4_K_M"), quants[0])
+
+            files_to_download = list(selected_group["files"])
+            download_label = (
+                f"{selected_group['quant']} ({len(files_to_download)} files)"
+                if len(files_to_download) > 1
+                else f"{selected_group['quant']} ({files_to_download[0]})"
+            )
 
         target_dir = os.path.join(model_dir, repo_id)
         os.makedirs(target_dir, exist_ok=True)
-        dest_model_path = os.path.join(target_dir, filename)
 
-        if os.path.exists(dest_model_path) or os.path.islink(dest_model_path):
-            logger.info(f"Model file {filename} already exists at {dest_model_path}. Skipping download.")
-        else:
-            logger.info(f"Downloading {filename} from {repo_id} to standard cache...")
-            cached_model_path = hf_hub_download(repo_id=repo_id, filename=filename)
-            if os.path.exists(dest_model_path) or os.path.islink(dest_model_path):
-                os.remove(dest_model_path)
-            os.symlink(cached_model_path, dest_model_path)
+        for rfile in files_to_download:
+            _download_and_symlink(repo_id, rfile, target_dir)
 
-        mmproj_filename = None
-        try:
-            repo_info = api.repo_info(repo_id)
-            sibling_names = [sibling.rfilename for sibling in repo_info.siblings]
+        downloaded_companions: list[str] = []
+        for comp_type in ("mmproj", "mtp", "dflash", "eagle3"):
+            comp_file = companions.get(comp_type)
+            if comp_file:
+                try:
+                    _download_and_symlink(repo_id, comp_file, target_dir)
+                    downloaded_companions.append(comp_file)
+                except Exception as comp_err:
+                    logger.warning(f"Could not download companion {comp_type} file ({comp_file}): {comp_err}")
 
-            def find_sibling(target: str) -> str | None:
-                for name in sibling_names:
-                    if name == target or name.endswith("/" + target):
-                        return name
-                return None
-
-            for target_opts in [
-                ("mmproj-BF16.gguf", "mmproj-bf16.gguf"),
-                ("mmproj-F16.gguf", "mmproj-f16.gguf"),
-                ("mmproj-F32.gguf", "mmproj-f32.gguf"),
-            ]:
-                for opt in target_opts:
-                    found = find_sibling(opt)
-                    if found:
-                        mmproj_filename = found
-                        break
-                if mmproj_filename:
-                    break
-
-            if mmproj_filename:
-                local_mmproj_path = os.path.join(target_dir, mmproj_filename)
-                if os.path.exists(local_mmproj_path) or os.path.islink(local_mmproj_path):
-                    logger.info(f"mmproj file {mmproj_filename} already exists at {local_mmproj_path}. Skipping download.")
-                else:
-                    logger.info(f"Downloading mmproj file {mmproj_filename} from {repo_id} to standard cache...")
-                    cached_mmproj_path = hf_hub_download(repo_id=repo_id, filename=mmproj_filename)
-                    if os.path.exists(local_mmproj_path) or os.path.islink(local_mmproj_path):
-                        os.remove(local_mmproj_path)
-                    os.symlink(cached_mmproj_path, local_mmproj_path)
-                    logger.info(f"Downloaded and symlinked mmproj file {mmproj_filename} successfully.")
-        except Exception as mm_err:
-            logger.warning(f"Could not check or download mmproj file: {mm_err}")
-
-        logger.info("Download complete.")
-        return True, filename, mmproj_filename
+        logger.info(f"Download complete for {repo_id}: {download_label} + companions={downloaded_companions}")
+        return True, download_label, downloaded_companions
 
     except Exception as e:
         logger.error(f"Error downloading model: {e}")
-        return False, str(e), None
+        return False, str(e), []

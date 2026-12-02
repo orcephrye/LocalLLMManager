@@ -189,10 +189,56 @@ class LiteLLMManager:
             logger.warning(f"Error cleaning up stale LiteLLM models: {e}")
         return removed
 
-    def register_model(self, alias: str, host: str, port: int, is_local: bool = True) -> tuple[bool, str]:
+    def register_model(
+        self,
+        alias: str,
+        host: str,
+        port: int,
+        is_local: bool = True,
+        metadata: dict | None = None,
+    ) -> tuple[bool, str]:
         """Registers a running llama-server instance with LiteLLM Proxy via POST /model/new."""
         target_host = self.local_node_host if (is_local or host in ("localhost", "127.0.0.1")) else host
         api_base = f"http://{target_host}:{port}/v1"
+
+        meta = metadata or {}
+        model_info: dict = {
+            "managed_by": MANAGED_BY_TAG,
+            "node_host": host,
+            "node_port": port,
+            "mode": "embedding" if meta.get("is_embedding") else "chat",
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+        }
+
+        n_ctx = meta.get("n_ctx")
+        n_predict = meta.get("n_predict")
+        if isinstance(n_ctx, int) and n_ctx > 0:
+            model_info["max_input_tokens"] = n_ctx
+            model_info["max_tokens"] = n_ctx
+
+            if isinstance(n_predict, int) and n_predict > 0:
+                model_info["max_output_tokens"] = n_predict
+            else:
+                env_cap_str = os.getenv("LITELLM_DEFAULT_MAX_OUTPUT_TOKENS", "").strip()
+                env_cap = int(env_cap_str) if env_cap_str.isdigit() and int(env_cap_str) > 0 else None
+                model_info["max_output_tokens"] = min(n_ctx, env_cap) if env_cap else n_ctx
+        elif isinstance(n_predict, int) and n_predict > 0:
+            model_info["max_output_tokens"] = n_predict
+
+        for key in (
+            "supports_vision",
+            "supports_audio_input",
+            "supports_function_calling",
+            "supports_reasoning",
+            "total_slots",
+            "n_ctx_train",
+            "n_params",
+            "model_size_bytes",
+            "mtp_enabled",
+        ):
+            if key in meta and meta[key] is not None:
+                model_info[key] = meta[key]
 
         payload = {
             "model_name": alias,
@@ -201,11 +247,7 @@ class LiteLLMManager:
                 "api_base": api_base,
                 "api_key": "none",
             },
-            "model_info": {
-                "managed_by": MANAGED_BY_TAG,
-                "node_host": host,
-                "node_port": port,
-            },
+            "model_info": model_info,
         }
 
         try:

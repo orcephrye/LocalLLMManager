@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>GGUF Files - {{ repo_id }}</title>
+    <title>GGUF Quants - {{ repo_id }}</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
     <script>
         (function() {
@@ -12,15 +12,15 @@
         })();
     </script>
     <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
-
 </head>
 <body>
     <button id="theme-toggle" class="theme-toggle-btn" aria-label="Toggle Theme">
         <span class="theme-toggle-icon">🌙</span>
     </button>
-    <div class="container">
+    <div class="container container-wide">
         <a href="/search_hf" class="nav-link">&laquo; Back to Search Results</a>
-        <h1>GGUF Files for {{ repo_id }}</h1>
+        <a href="/" class="nav-link">&laquo; Back to Model Manager</a>
+        <h1>GGUF Quants for {{ repo_id }}</h1>
 
         <!-- Centralized Target Node Selector -->
         <div class="card" style="margin-bottom: 1.5rem; padding: 1.25rem 1.5rem;">
@@ -52,21 +52,55 @@
           {% endif %}
         {% endwith %}
 
-        {% if gguf_files %}
-            <ul class="file-list">
-                {% for filename in gguf_files %}
-                    <li>
-                        <span>{{ filename }}</span>
-                        <form action="/download" method="POST" class="download-form" style="margin:0; display:inline-block;">
-                            <input type="hidden" name="repo_id" value="{{ repo_id }}">
-                            <input type="hidden" name="filename" value="{{ filename }}">
-                            <button type="submit" class="button-small">Download</button>
-                        </form>
-                    </li>
-                {% endfor %}
-            </ul>
+        {% if companions %}
+            <div class="card" style="margin-bottom: 1.5rem; padding: 1rem 1.5rem; background: var(--container-bg);">
+                <div style="font-weight: 600; margin-bottom: 0.5rem;">Supporting Files (Automatically Downloaded with Any Quant)</div>
+                <div style="display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.9rem;">
+                    {% for comp_type, comp_file in companions.items() %}
+                        <span style="padding: 4px 10px; border-radius: 6px; border: 1px solid var(--border-color); background: var(--card-bg);">
+                            <strong style="text-transform: uppercase; color: var(--primary-color);">{{ comp_type }}:</strong>
+                            <code>{{ comp_file }}</code>
+                        </span>
+                    {% endfor %}
+                </div>
+            </div>
+        {% endif %}
+
+        {% if quants %}
+            <div class="table-container">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Quant</th>
+                            <th>Total Size</th>
+                            <th>Parts</th>
+                            <th class="col-action">Action</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for q in quants %}
+                            <tr>
+                                <td>
+                                    <strong>{{ q.quant }}</strong>
+                                    <br>
+                                    <small style="color: var(--text-muted);">{{ q.files[0] }}{% if q.num_parts > 1 %} (+{{ q.num_parts - 1 }} more){% endif %}</small>
+                                </td>
+                                <td>{{ q.total_size_str }}</td>
+                                <td>{{ q.num_parts }} {{ 'file' if q.num_parts == 1 else 'shards' }}</td>
+                                <td class="col-action">
+                                    <form action="/download" method="POST" class="download-form" style="margin:0; display:inline-block;">
+                                        <input type="hidden" name="repo_id" value="{{ repo_id }}">
+                                        <input type="hidden" name="quant_tag" value="{{ q.quant }}">
+                                        <button type="submit" class="button-small">Download Quant</button>
+                                    </form>
+                                </td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
         {% else %}
-            <p>No GGUF files found for this repository, or an error occurred.</p>
+            <p>No GGUF quants found for this repository, or an error occurred.</p>
         {% endif %}
 
     </div>
@@ -79,13 +113,8 @@
     </div>
 
      <script>
-        // Get the modal
         var modal = document.getElementById("loadingModal");
-
-        // Get the <span> element that closes the modal
         var span = document.getElementsByClassName("close")[0];
-
-        // Get all download forms
         var downloadForms = document.querySelectorAll(".download-form");
 
         function toggleAllNodes(masterCheckbox) {
@@ -95,7 +124,6 @@
             });
         }
 
-        // When the user clicks on a download button, append selected nodes and open the modal
         downloadForms.forEach(function(form) {
             form.addEventListener("submit", function(event) {
                 const checkedCheckboxes = document.querySelectorAll('.node-download-checkbox:checked');
@@ -104,8 +132,7 @@
                     event.preventDefault();
                     return;
                 }
-                
-                // Append node_ids to this form
+
                 checkedCheckboxes.forEach(cb => {
                     const hiddenInput = document.createElement('input');
                     hiddenInput.type = 'hidden';

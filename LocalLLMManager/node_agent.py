@@ -19,6 +19,7 @@ from model_store import (
     delete_local_repo,
     download_model_from_hf,
     find_mmproj_file,
+    find_mtp_file,
     get_disk_space_info,
     get_local_models,
     get_local_repos_and_files,
@@ -43,6 +44,9 @@ def main(argv: list[str] | None = None) -> int:
 
     p_mmproj = subparsers.add_parser("find-mmproj", help="Find companion mmproj GGUF for a model.")
     p_mmproj.add_argument("--model-path", required=True, help="Absolute path of the GGUF model file.")
+
+    p_mtp = subparsers.add_parser("find-mtp", help="Find companion MTP GGUF for a model.")
+    p_mtp.add_argument("--model-path", required=True, help="Absolute path of the GGUF model file.")
 
     p_vram = subparsers.add_parser("estimate-vram", help="Estimate VRAM usage for a GGUF model.")
     p_vram.add_argument("--path", required=True, help="Absolute path of the GGUF model file.")
@@ -87,8 +91,16 @@ def main(argv: list[str] | None = None) -> int:
         if not is_path_in_model_dir(args.model_path, model_dir):
             print(json.dumps({"mmproj": None}))
             return 0
-        mmproj = find_mmproj_file(os.path.dirname(args.model_path))
+        mmproj = find_mmproj_file(os.path.dirname(args.model_path), stop_dir=model_dir)
         print(json.dumps({"mmproj": mmproj}))
+        return 0
+
+    if args.command == "find-mtp":
+        if not is_path_in_model_dir(args.model_path, model_dir):
+            print(json.dumps({"mtp": None}))
+            return 0
+        mtp = find_mtp_file(os.path.dirname(args.model_path), stop_dir=model_dir)
+        print(json.dumps({"mtp": mtp}))
         return 0
 
     if args.command == "estimate-vram":
@@ -104,7 +116,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "download":
         os.makedirs(model_dir, exist_ok=True)
-        success, result, mmproj_filename = download_model_from_hf(
+        success, result, companions = download_model_from_hf(
             repo_id=args.repo_id,
             model_dir=model_dir,
             filename=args.filename,
@@ -112,8 +124,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         if success:
             msg = f"Successfully downloaded {result}"
-            if mmproj_filename:
-                msg += f" and {os.path.basename(mmproj_filename)}"
+            if companions:
+                comp_names = ", ".join(os.path.basename(c) for c in companions)
+                msg += f" + {comp_names}"
             print(json.dumps({"success": True, "message": msg}))
             return 0
         print(json.dumps({"success": False, "message": result}))

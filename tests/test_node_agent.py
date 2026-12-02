@@ -35,6 +35,20 @@ def test_node_agent_list_and_disk_space(tmp_path):
     assert r_mm.returncode == 0
     assert json.loads(r_mm.stdout) == {"mmproj": str(mmproj)}
 
+    r_no_mtp = _run_agent(tmp_path, "find-mtp", "--model-path", str(model_file))
+    assert r_no_mtp.returncode == 0
+    assert json.loads(r_no_mtp.stdout) == {"mtp": None}
+
+    mtp_file = repo_dir / "mtp-demo.gguf"
+    mtp_file.write_bytes(b"MTP")
+    r_mtp = _run_agent(tmp_path, "find-mtp", "--model-path", str(model_file))
+    assert r_mtp.returncode == 0
+    assert json.loads(r_mtp.stdout) == {"mtp": str(mtp_file)}
+
+    r_bad_mtp = _run_agent(tmp_path, "find-mtp", "--model-path", "/etc/passwd")
+    assert r_bad_mtp.returncode == 0
+    assert json.loads(r_bad_mtp.stdout) == {"mtp": None}
+
 
 def test_node_agent_delete_and_traversal_guards(tmp_path):
     repo_dir = tmp_path / "org" / "repo"

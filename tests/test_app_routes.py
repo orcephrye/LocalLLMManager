@@ -137,3 +137,114 @@ def test_refresh_cache_runs_in_background_and_reports_status(client):
         threading.Event().wait(0.02)
 
     assert st["status"] == "completed"
+
+
+def test_api_repo_quants_and_list_files_route(client):
+    fake_grouped = {
+        "repo_id": "unsloth/gemma-4-E2B-it-GGUF",
+        "quants": [
+            {
+                "quant": "UD-Q4_K_XL",
+                "files": ["gemma-4-E2B-it-UD-Q4_K_XL.gguf"],
+                "num_parts": 1,
+                "total_size_bytes": 3_184_496_736,
+                "total_size_str": "2.97 GB",
+            }
+        ],
+        "companions": {
+            "mmproj": "mmproj-BF16.gguf",
+            "mtp": "mtp-gemma-4-E2B-it.gguf",
+            "dflash": None,
+            "eagle3": None,
+        },
+    }
+
+    with patch("app.list_repo_quants", return_value=(fake_grouped, None)):
+        r_api = client.get("/api/repo_quants?repo_id=unsloth/gemma-4-E2B-it-GGUF:UD-Q4_K_XL")
+        assert r_api.status_code == 200
+        payload = r_api.get_json()
+        assert payload["repo_id"] == "unsloth/gemma-4-E2B-it-GGUF"
+        assert payload["requested_quant"] == "UD-Q4_K_XL"
+        assert payload["quants"][0]["quant"] == "UD-Q4_K_XL"
+        assert payload["companions"] == {"mmproj": "mmproj-BF16.gguf", "mtp": "mtp-gemma-4-E2B-it.gguf"}
+
+        r_page = client.get("/list_files?repo_id=unsloth/gemma-4-E2B-it-GGUF")
+        assert r_page.status_code == 200
+        html = r_page.get_data(as_text=True)
+        assert "UD-Q4_K_XL" in html
+        assert "mmproj-BF16.gguf" in html
+        assert "mtp-gemma-4-E2B-it.gguf" in html
+
+
+def test_api_model_capabilities_and_load_with_mtp(client, tmp_path):
+    repo_dir = tmp_path / "unsloth" / "gemma"
+    repo_dir.mkdir(parents=True)
+    model_file = repo_dir / "gemma-UD-Q4_K_XL.gguf"
+    model_file.write_bytes(b"GGUF")
+    rel_model = "unsloth/gemma/gemma-UD-Q4_K_XL.gguf"
+
+    # Without MTP file
+    r_no = client.get(f"/api/model_capabilities?filename={rel_model}&node_id=0")
+    assert r_no.status_code == 200
+    assert r_no.get_json() == {"mtp_supported": False, "mtp_file": None}
+
+    # Add MTP file
+    mtp_file = repo_dir / "mtp-gemma.gguf"
+    mtp_file.write_bytes(b"MTP")
+    r_yes = client.get(f"/api/model_capabilities?filename={rel_model}&node_id=0")
+    assert r_yes.status_code == 200
+    assert r_yes.get_json() == {"mtp_supported": True, "mtp_file": "mtp-gemma.gguf"}
+
+    # Traversal rejected
+    r_bad = client.get("/api/model_capabilities?filename=../../etc/passwd&node_id=0")
+    assert r_bad.status_code == 400
+
+    # Remote capabilities
+    with patch("app.run_remote_agent", return_value=(True, {"mtp": "/home/rye/models/org/mtp-gemma.gguf"})):
+        r_rem = client.get("/api/model_capabilities?filename=org/gemma.gguf&node_id=1")
+        assert r_rem.status_code == 200
+        assert r_rem.get_json() == {"mtp_supported": True, "mtp_file": "mtp-gemma.gguf"}
+
+    # Verify POST /load with enable_mtp=1 passes --spec-type draft-mtp and --spec-draft-model
+    import io
+    from unittest.mock import MagicMock
+
+    fake_proc = MagicMock()
+    fake_proc.pid = 12345
+    fake_proc.poll.return_value = None
+    fake_proc.stdout = io.StringIO("")
+    fake_proc.stderr = io.StringIO("")
+
+    with (
+        patch("app.subprocess.Popen", return_value=fake_proc) as mock_popen,
+        patch("app.wait_for_llama_server", return_value=(True, "Ready")),
+        patch("app.save_custom_args"),
+    ):
+        resp = client.post(
+            "/load",
+            data={"node_id": "0", "model_file": rel_model, "enable_mtp": "1"},
+        )
+        assert resp.status_code == 302
+        cmd = mock_popen.call_args[0][0]
+        assert "--spec-type" in cmd
+        assert cmd[cmd.index("--spec-type") + 1] == "draft-mtp"
+        assert "--spec-draft-model" in cmd
+        assert cmd[cmd.index("--spec-draft-model") + 1] == str(mtp_file)
+
+    # Verify POST /load without enable_mtp does NOT pass MTP flags
+    app.llm_server_contexts.clear()
+    fake_proc.stdout = io.StringIO("")
+    fake_proc.stderr = io.StringIO("")
+    with (
+        patch("app.subprocess.Popen", return_value=fake_proc) as mock_popen,
+        patch("app.wait_for_llama_server", return_value=(True, "Ready")),
+        patch("app.save_custom_args"),
+    ):
+        resp = client.post(
+            "/load",
+            data={"node_id": "0", "model_file": rel_model},
+        )
+        assert resp.status_code == 302
+        cmd = mock_popen.call_args[0][0]
+        assert "--spec-type" not in cmd
+        assert "--spec-draft-model" not in cmd

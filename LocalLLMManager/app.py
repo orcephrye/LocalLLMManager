@@ -39,6 +39,7 @@ from ggufvramestimator import run_estimator
 from litellm_manager import LiteLLMManager
 from llama_runner import (
     drain_server_stream,
+    fetch_llama_server_metadata,
     find_next_available_port,
     resolve_context_key,
     terminate_server_context,
@@ -49,11 +50,13 @@ from model_store import (
     delete_local_repo,
     download_model_from_hf,
     find_mmproj_file,
+    find_mtp_file,
     get_disk_space_info,
     get_local_models,
     get_local_repos_and_files,
     is_path_in_model_dir,
-    list_gguf_files,
+    list_repo_quants,
+    parse_repo_and_quant,
     search_huggingface,
 )
 from nodes import (
@@ -125,7 +128,7 @@ def download_worker(node: dict, repo_id: str, filename: str | None, quant_tag: s
 
     try:
         if node["is_local"]:
-            success, result, mmproj_filename = download_model_from_hf(
+            success, result, companions = download_model_from_hf(
                 repo_id=repo_id,
                 model_dir=MODEL_DIR,
                 filename=filename,
@@ -134,8 +137,9 @@ def download_worker(node: dict, repo_id: str, filename: str | None, quant_tag: s
             with downloads_lock:
                 if success:
                     msg = f"Successfully downloaded {result}"
-                    if mmproj_filename:
-                        msg += f" and {os.path.basename(mmproj_filename)}"
+                    if companions:
+                        comp_names = ", ".join(os.path.basename(c) for c in companions)
+                        msg += f" + {comp_names}"
                     background_downloads[key]["status"] = "Completed"
                     background_downloads[key]["message"] = msg
                     logger.info(f"Local download worker success: {msg}")
@@ -390,22 +394,50 @@ def search_hf_models():
 
 @app.route("/list_files", methods=["GET"])
 def list_files_route():
-    """Route to list GGUF files for a given repo."""
+    """Route to list grouped GGUF quants and supporting files for a given repo."""
     repo_id = request.args.get("repo_id")
     if not repo_id:
-        flash("Repo ID is required to list files.", "error")
+        flash("Repo ID is required to list quants.", "error")
         return redirect(url_for("search_hf_models"))
 
-    gguf_files, err = list_gguf_files(repo_id)
-    if err:
-        flash(f"Error listing files: {err}", "error")
+    grouped, err = list_repo_quants(repo_id)
+    if err or not grouped:
+        flash(f"Error listing quants: {err or 'Unknown error'}", "error")
+        quants = []
+        companions = {}
+        clean_repo_id = repo_id
+    else:
+        clean_repo_id = grouped["repo_id"]
+        quants = grouped["quants"]
+        companions = {k: v for k, v in grouped["companions"].items() if v}
 
     return render_template(
         "list_files.html",
-        repo_id=repo_id,
-        gguf_files=gguf_files,
+        repo_id=clean_repo_id,
+        quants=quants,
+        companions=companions,
         nodes=_get_nodes_snapshot(),
     )
+
+
+@app.route("/api/repo_quants", methods=["GET"])
+def api_repo_quants():
+    """Returns grouped GGUF quants and detected supporting files for a Hugging Face repo."""
+    raw_repo_id = request.args.get("repo_id", "").strip()
+    if not raw_repo_id:
+        return jsonify({"error": "repo_id is required"}), 400
+
+    clean_repo, requested_quant = parse_repo_and_quant(raw_repo_id)
+    grouped, err = list_repo_quants(clean_repo)
+    if err or not grouped:
+        return jsonify({"error": err or "Failed to fetch repo quants"}), 502
+
+    return jsonify({
+        "repo_id": grouped["repo_id"],
+        "requested_quant": requested_quant,
+        "quants": grouped["quants"],
+        "companions": {k: v for k, v in grouped["companions"].items() if v},
+    })
 
 
 @app.route("/status")
@@ -462,9 +494,10 @@ def api_refresh_cache_status():
 @app.route("/download", methods=["POST"])
 def download_model():
     """Handles downloading a model from Hugging Face on one or more nodes."""
-    repo_id = request.form.get("repo_id")
-    filename = request.form.get("filename")
-    quant_tag = request.form.get("quant_tag")
+    raw_repo_id = request.form.get("repo_id", "")
+    filename = request.form.get("filename") or None
+    raw_quant_tag = request.form.get("quant_tag") or None
+    repo_id, quant_tag = parse_repo_and_quant(raw_repo_id, raw_quant_tag)
     node_ids_str = request.form.getlist("node_ids")
 
     if not repo_id:
@@ -524,6 +557,7 @@ def load_model():
     model_alias = request.form.get("model_alias", "").strip()
     custom_args_str = request.form.get("custom_args", "")
     node_id_str = request.form.get("node_id", "0")
+    enable_mtp = request.form.get("enable_mtp", "").lower() in ("1", "true", "on", "yes")
 
     if not model_file:
         flash("No model selected.", "error")
@@ -577,7 +611,7 @@ def load_model():
     # Determine mmproj companion path
     mmproj_path = None
     if node["is_local"]:
-        mmproj_path = find_mmproj_file(os.path.dirname(model_path))
+        mmproj_path = find_mmproj_file(os.path.dirname(model_path), stop_dir=MODEL_DIR)
     else:
         ok_mm, mm_data = run_remote_agent(node, "find-mmproj", "--model-path", remote_model_path)
         if ok_mm and isinstance(mm_data, dict):
@@ -585,6 +619,29 @@ def load_model():
 
     if mmproj_path and "--mmproj" not in custom_args:
         custom_args.extend(["--mmproj", mmproj_path])
+
+    # Enable MTP speculative decoding if requested and a companion MTP head is present
+    mtp_attached = False
+    if enable_mtp:
+        mtp_path = None
+        if node["is_local"]:
+            mtp_path = find_mtp_file(os.path.dirname(model_path), stop_dir=MODEL_DIR)
+        else:
+            ok_mtp, mtp_data = run_remote_agent(node, "find-mtp", "--model-path", remote_model_path)
+            if ok_mtp and isinstance(mtp_data, dict):
+                mtp_path = mtp_data.get("mtp")
+
+        if mtp_path:
+            existing_flags = {arg.split("=", 1)[0] for arg in custom_args}
+            if "--spec-type" not in existing_flags:
+                custom_args.extend(["--spec-type", "draft-mtp"])
+            if not (existing_flags & {"--spec-draft-model", "-md", "--model-draft"}):
+                custom_args.extend(["--spec-draft-model", mtp_path])
+            mtp_attached = True
+        else:
+            logger.warning(f"MTP was requested for '{model_file}', but no companion MTP file was found.")
+
+    is_embedding_model = any(arg in ("--embeddings", "--embedding") for arg in custom_args)
 
     if "-c" not in custom_args and "--context-size" not in custom_args:
         custom_args.extend(["-c", "4096"])
@@ -670,11 +727,20 @@ def load_model():
                 flash(f"Failed to start llama-server: {ready_msg} {tail_err[:200]}", "error")
                 return redirect(url_for("index"))
 
+            server_metadata = fetch_llama_server_metadata(host, remote_port)
+            server_metadata["is_embedding"] = is_embedding_model
+            server_metadata["mtp_enabled"] = mtp_attached
+            if mmproj_path and "supports_vision" not in server_metadata:
+                server_metadata["supports_vision"] = True
+            new_context["metadata"] = server_metadata
+
             with contexts_lock:
                 llm_server_contexts[context_id] = new_context
 
             if litellm_manager:
-                reg_ok, reg_res = litellm_manager.register_model(alias, host, remote_port, is_local=True)
+                reg_ok, reg_res = litellm_manager.register_model(
+                    alias, host, remote_port, is_local=True, metadata=server_metadata
+                )
                 if reg_ok:
                     new_context["litellm_model_id"] = reg_res
                 else:
@@ -771,11 +837,20 @@ def load_model():
             new_context["metrics_thread_stderr"] = stderr_thread
             new_context["metrics_thread_stdout"] = stdout_thread
 
+            server_metadata = fetch_llama_server_metadata(node["host"], remote_port)
+            server_metadata["is_embedding"] = is_embedding_model
+            server_metadata["mtp_enabled"] = mtp_attached
+            if mmproj_path and "supports_vision" not in server_metadata:
+                server_metadata["supports_vision"] = True
+            new_context["metadata"] = server_metadata
+
             with contexts_lock:
                 llm_server_contexts[context_id] = new_context
 
             if litellm_manager:
-                reg_ok, reg_res = litellm_manager.register_model(alias, node["host"], remote_port, is_local=False)
+                reg_ok, reg_res = litellm_manager.register_model(
+                    alias, node["host"], remote_port, is_local=False, metadata=server_metadata
+                )
                 if reg_ok:
                     new_context["litellm_model_id"] = reg_res
                 else:
@@ -1080,6 +1155,51 @@ def api_nodes_devices():
     return jsonify({"nodes": nodes_info})
 
 
+@app.route("/api/model_capabilities")
+def api_model_capabilities():
+    """Returns detected companion capabilities (e.g. MTP support) for a model on a specific node."""
+    filename = request.args.get("filename")
+    node_id_str = request.args.get("node_id", "0")
+    if not filename:
+        return jsonify({"error": "No filename provided"}), 400
+
+    try:
+        node_id = int(node_id_str)
+    except ValueError:
+        return jsonify({"error": "Invalid node_id"}), 400
+
+    node = _get_node_by_id(node_id)
+    if node is None and node_id == 0:
+        node = {"id": 0, "is_local": True, "is_active": True, "model_dir": MODEL_DIR}
+
+    if not node or not node.get("is_active", True):
+        return jsonify({"error": "Node not found or inactive"}), 404
+
+    if node["is_local"]:
+        model_path = os.path.join(MODEL_DIR, filename)
+        if not is_path_in_model_dir(model_path, MODEL_DIR):
+            return jsonify({"error": "Invalid model file path"}), 400
+        mtp_path = find_mtp_file(os.path.dirname(model_path), stop_dir=MODEL_DIR)
+        return jsonify({
+            "mtp_supported": bool(mtp_path),
+            "mtp_file": os.path.basename(mtp_path) if mtp_path else None,
+        })
+
+    remote_model_path = os.path.join(node["model_dir"], filename)
+    if not is_path_in_model_dir(remote_model_path, node["model_dir"]):
+        return jsonify({"error": "Invalid model file path"}), 400
+
+    ok, data = run_remote_agent(node, "find-mtp", "--model-path", remote_model_path, timeout=15)
+    if not ok or not isinstance(data, dict):
+        return jsonify({"mtp_supported": False, "mtp_file": None})
+
+    mtp_path = data.get("mtp")
+    return jsonify({
+        "mtp_supported": bool(mtp_path),
+        "mtp_file": os.path.basename(mtp_path) if mtp_path else None,
+    })
+
+
 @app.route("/api/estimate_vram")
 def estimate_vram_route():
     filename = request.args.get("filename")
@@ -1185,15 +1305,16 @@ if __name__ == "__main__":
         logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
     if args.download_repo_id:
-        success, result, mmproj_filename = download_model_from_hf(
+        success, result, companions = download_model_from_hf(
             repo_id=args.download_repo_id,
             model_dir=MODEL_DIR,
             filename=args.download_file,
             quant_tag=args.download_quant_tag,
         )
         if success:
-            if mmproj_filename:
-                print(f"SUCCESS: Successfully downloaded {result} and {os.path.basename(mmproj_filename)}!")
+            if companions:
+                comp_names = ", ".join(os.path.basename(c) for c in companions)
+                print(f"SUCCESS: Successfully downloaded {result} + {comp_names}!")
             else:
                 print(f"SUCCESS: Successfully downloaded {result}!")
             sys.exit(0)

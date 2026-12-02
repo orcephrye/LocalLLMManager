@@ -61,3 +61,44 @@ def test_resolve_context_key():
     assert llama_runner.resolve_context_key(contexts, port_str="8100") == "0-8100"
     assert llama_runner.resolve_context_key(contexts, context_id="missing") is None
     assert llama_runner.resolve_context_key(contexts, port_str="not-an-int") is None
+
+
+def test_fetch_llama_server_metadata_full_and_fallback():
+    props_resp = MagicMock(status_code=200)
+    props_resp.json.return_value = {
+        "default_generation_settings": {
+            "n_ctx": 32768,
+            "params": {"n_predict": -1},
+        },
+        "total_slots": 2,
+        "modalities": {"vision": True, "audio": False},
+        "chat_template_caps": {"supports_tools": True, "supports_thinking": True},
+    }
+    models_resp = MagicMock(status_code=200)
+    models_resp.json.return_value = {
+        "data": [
+            {
+                "id": "gemma-4",
+                "meta": {"n_ctx_train": 131072, "n_params": 4_000_000_000, "size": 3_184_496_736},
+            }
+        ]
+    }
+
+    with patch("llama_runner.requests.get", side_effect=[props_resp, models_resp]):
+        meta = llama_runner.fetch_llama_server_metadata("localhost", 8100)
+
+    assert meta == {
+        "n_ctx": 32768,
+        "total_slots": 2,
+        "supports_vision": True,
+        "supports_audio_input": False,
+        "supports_function_calling": True,
+        "supports_reasoning": True,
+        "n_ctx_train": 131072,
+        "n_params": 4_000_000_000,
+        "model_size_bytes": 3_184_496_736,
+    }
+
+    # Unreachable server returns empty dict without raising
+    with patch("llama_runner.requests.get", side_effect=OSError("connection refused")):
+        assert llama_runner.fetch_llama_server_metadata("localhost", 8100) == {}

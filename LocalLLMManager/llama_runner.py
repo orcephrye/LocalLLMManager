@@ -88,6 +88,82 @@ def wait_for_llama_server(
     return False, f"Timed out after {timeout}s waiting for llama-server on {probe_host}:{port} to become ready."
 
 
+def fetch_llama_server_metadata(host: str, port: int, timeout: int = 5) -> dict:
+    """
+    Queries a running llama-server's GET /props and GET /v1/models endpoints
+    to extract active context size, output token limit, modalities, capabilities,
+    and GGUF architecture metadata. Best-effort: never raises on HTTP/parse errors.
+    """
+    probe_host = "127.0.0.1" if host in ("localhost", "0.0.0.0") else host
+    base_url = f"http://{probe_host}:{port}"
+    metadata: dict = {}
+
+    # 1. GET /props (active runtime settings, slots, modalities, chat template caps)
+    try:
+        props_resp = requests.get(f"{base_url}/props", timeout=timeout)
+        if props_resp.status_code == 200:
+            props = props_resp.json() or {}
+            gen_settings = props.get("default_generation_settings") or {}
+            n_ctx = gen_settings.get("n_ctx")
+            if isinstance(n_ctx, int) and n_ctx > 0:
+                metadata["n_ctx"] = n_ctx
+
+            params = gen_settings.get("params") or {}
+            n_predict = params.get("n_predict")
+            if isinstance(n_predict, int) and n_predict > 0:
+                metadata["n_predict"] = n_predict
+
+            total_slots = props.get("total_slots")
+            if isinstance(total_slots, int) and total_slots > 0:
+                metadata["total_slots"] = total_slots
+
+            modalities = props.get("modalities")
+            if isinstance(modalities, dict):
+                if "vision" in modalities:
+                    metadata["supports_vision"] = bool(modalities["vision"])
+                if "audio" in modalities:
+                    metadata["supports_audio_input"] = bool(modalities["audio"])
+
+            caps = props.get("chat_template_caps")
+            if isinstance(caps, dict):
+                if "supports_tools" in caps or "supports_tool_calls" in caps:
+                    metadata["supports_function_calling"] = bool(
+                        caps.get("supports_tools") or caps.get("supports_tool_calls")
+                    )
+                if "supports_thinking" in caps:
+                    metadata["supports_reasoning"] = bool(caps.get("supports_thinking"))
+    except Exception as e:
+        logger.warning(f"Could not fetch /props from llama-server at {base_url}: {e}")
+
+    # 2. GET /v1/models (GGUF architecture metadata & capabilities)
+    try:
+        models_resp = requests.get(f"{base_url}/v1/models", timeout=timeout)
+        if models_resp.status_code == 200:
+            body = models_resp.json() or {}
+            data_list = body.get("data") or []
+            if data_list and isinstance(data_list[0], dict):
+                first = data_list[0]
+                meta = first.get("meta") or {}
+                if isinstance(meta.get("n_ctx_train"), int) and meta["n_ctx_train"] > 0:
+                    metadata["n_ctx_train"] = meta["n_ctx_train"]
+                if isinstance(meta.get("n_params"), int) and meta["n_params"] > 0:
+                    metadata["n_params"] = meta["n_params"]
+                if isinstance(meta.get("size"), int) and meta["size"] > 0:
+                    metadata["model_size_bytes"] = meta["size"]
+
+                model_caps = first.get("capabilities")
+                if isinstance(model_caps, list):
+                    lower_caps = {str(c).lower() for c in model_caps}
+                    if "multimodal" in lower_caps and "supports_vision" not in metadata:
+                        metadata["supports_vision"] = True
+                    if "tools" in lower_caps and "supports_function_calling" not in metadata:
+                        metadata["supports_function_calling"] = True
+    except Exception as e:
+        logger.warning(f"Could not fetch /v1/models from llama-server at {base_url}: {e}")
+
+    return metadata
+
+
 def terminate_server_context(
     context: dict,
     nodes_list: list[dict],
