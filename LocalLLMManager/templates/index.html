@@ -37,7 +37,7 @@
                     <strong>Status:</strong> {{ 'Connected' if proxy_running else 'Unavailable' }}
                 </p>
                 <p><strong>API Base:</strong> <code>{{ proxy_url }}/v1</code></p>
-                <p><strong>Admin UI:</strong> <a href="{{ proxy_url }}/ui" target="_blank" rel="noopener">{{ proxy_url }}/ui</a></p>
+                <p><strong>Admin UI:</strong> <a href="{{ local_node_host }}/ui" target="_blank" rel="noopener">{{ proxy_url }}/ui</a></p>
                 {% if proxy_master_key %}
                     <p><strong>API Key (Master Key):</strong> <code>{{ proxy_master_key }}</code></p>
                 {% else %}

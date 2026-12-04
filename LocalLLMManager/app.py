@@ -194,6 +194,9 @@ def index():
     all_custom_args = get_all_custom_args(DATABASE_FILE)
 
     proxy_url = litellm_manager.proxy_url if litellm_manager else None
+    local_node_host = litellm_manager.local_node_host if litellm_manager else None
+    if not local_node_host:
+        local_node_host = proxy_url
     proxy_master_key = litellm_manager.master_key if litellm_manager else ""
     proxy_managed = litellm_manager.managed if litellm_manager else True
     proxy_running = litellm_manager.is_running if litellm_manager else False
@@ -222,6 +225,7 @@ def index():
         proxy_running=proxy_running,
         nodes=nodes_snapshot,
         downloads_list=downloads_list,
+        local_node_host=local_node_host,
     )
 
 
