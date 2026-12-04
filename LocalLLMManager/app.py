@@ -194,9 +194,16 @@ def index():
     all_custom_args = get_all_custom_args(DATABASE_FILE)
 
     proxy_url = litellm_manager.proxy_url if litellm_manager else None
-    local_node_host = litellm_manager.local_node_host if litellm_manager else None
-    if not local_node_host:
-        local_node_host = proxy_url
+    admin_ui_url = None
+    if proxy_url:
+        # If proxy_url points to localhost/127.0.0.1, substitute the browser's host so the link works over LAN
+        browser_host = request.host.split(":")[0]
+        display_proxy_url = proxy_url
+        if browser_host not in ("127.0.0.1", "localhost"):
+            display_proxy_url = proxy_url.replace("://127.0.0.1", f"://{browser_host}").replace(
+                "://localhost", f"://{browser_host}"
+            )
+        admin_ui_url = f"{display_proxy_url.rstrip('/')}/ui"
     proxy_master_key = litellm_manager.master_key if litellm_manager else ""
     proxy_managed = litellm_manager.managed if litellm_manager else True
     proxy_running = litellm_manager.is_running if litellm_manager else False
@@ -225,7 +232,7 @@ def index():
         proxy_running=proxy_running,
         nodes=nodes_snapshot,
         downloads_list=downloads_list,
-        local_node_host=local_node_host,
+        admin_ui_url=admin_ui_url,
     )
 
 
